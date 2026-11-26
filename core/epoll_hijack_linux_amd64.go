@@ -168,6 +168,9 @@ func (c *epollConn) attachH1Async(req *Request) net.Conn {
 
 func (w *epollWorker) handoffH1Conn(c *epollConn, req *Request) {
 	var rawPrefix, decryptedPrefix, pendingOut []byte
+	if len(c.heldPlain) > 0 {
+		c.sealHeldPlain()
+	}
 	if c.writeSent < len(c.writeBuf) {
 		pendingOut = append([]byte(nil), c.writeBuf[c.writeSent:]...)
 	}

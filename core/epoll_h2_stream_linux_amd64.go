@@ -251,6 +251,7 @@ func (c *epollConn) h2PumpTask(w *epollWorker, sw *epollH2StreamWriter) {
 			c.h2Streaming = make(map[uint32]*epollH2StreamWriter)
 		}
 		c.h2Streaming[sw.streamID] = sw
+		c.expireBodyPause()
 	}
 	c.h2PumpSealed(w, sw)
 	w.markFlush(c)
@@ -402,6 +403,7 @@ func (c *epollConn) h2FinishStreamed(w *epollWorker, stream *H2Stream, sw *epoll
 			c.h2Streaming = make(map[uint32]*epollH2StreamWriter)
 		}
 		c.h2Streaming[sw.streamID] = sw
+		c.expireBodyPause()
 	}
 	c.h2Draining++
 	c.h2PumpSealed(w, sw)

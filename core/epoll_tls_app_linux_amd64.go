@@ -3,6 +3,10 @@
 package core
 
 func (c *epollConn) sealTLSAppData(dst, plain []byte) []byte {
+	if len(c.heldPlain) > 0 {
+		dst = c.sealHeldPlainInto(dst)
+	}
+	dst = c.reserveSealRoom(dst, len(plain))
 	if c.tls12 != nil {
 		return buildTLS12AppDataRecords(dst, c.tls12.writer, plain)
 	}
@@ -13,6 +17,10 @@ func (c *epollConn) sealTLSAppData(dst, plain []byte) []byte {
 }
 
 func (c *epollConn) sealTLSAppDataParts(dst, head, body []byte) []byte {
+	if len(c.heldPlain) > 0 {
+		dst = c.sealHeldPlainInto(dst)
+	}
+	dst = c.reserveSealRoom(dst, len(head)+len(body))
 	if c.tls12 != nil {
 		return buildTLS12AppDataRecordsParts(dst, c.tls12.writer, head, body)
 	}
@@ -23,9 +31,13 @@ func (c *epollConn) sealTLSAppDataParts(dst, head, body []byte) []byte {
 }
 
 func (c *epollConn) sealTLSResponseBody(dst, head, body []byte) []byte {
+	if len(c.heldPlain) > 0 {
+		dst = c.sealHeldPlainInto(dst)
+	}
 	if c.tls12 != nil || len(head)+len(body) <= tlsMutableSealMinBytes || !c.resp.ownsBodyBuffer(body) {
 		return c.sealTLSAppDataParts(dst, head, body)
 	}
+	dst = c.reserveSealRoom(dst, len(head)+len(body))
 	if c.appWriter.keyWornOut() {
 		dst = c.renewWriteKey(dst)
 	}
@@ -33,9 +45,13 @@ func (c *epollConn) sealTLSResponseBody(dst, head, body []byte) []byte {
 }
 
 func (c *epollConn) sealTLSFrameAroundBody(dst, head, body []byte, off, n int, mutable bool) []byte {
+	if len(c.heldPlain) > 0 {
+		dst = c.sealHeldPlainInto(dst)
+	}
 	if !mutable || c.tls12 != nil || len(head) > tlsRecordAroundMaxPrefix || off < len(head) {
 		return c.sealTLSAppDataParts(dst, head, body[off:off+n])
 	}
+	dst = c.reserveSealRoom(dst, len(head)+n)
 	if c.appWriter.keyWornOut() {
 		dst = c.renewWriteKey(dst)
 	}
@@ -91,7 +107,16 @@ func (c *epollConn) epollTLSEncryptResponse(srv *Server, plain []byte) {
 }
 
 func (c *epollConn) epollTLSApplicationH2(srv *Server) int {
+	if c.h2.bodyBacklog && !c.bodyPaused {
+		c.h2.bodyBacklog = false
+		if act := c.epollTLSH2Drain(srv); act == epollActionCloseAfterFlush {
+			return act
+		}
+	}
 	for {
+		if c.bodyPaused {
+			return epollActionNeedRead
+		}
 		action, gotData := c.epollTLSDecryptToApp(srv)
 		if action == epollActionNeedRead || action == epollActionCloseAfterFlush {
 			if act := c.epollTLSH2Drain(srv); act == epollActionCloseAfterFlush {

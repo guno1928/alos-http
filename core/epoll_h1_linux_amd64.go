@@ -99,10 +99,8 @@ func (c *epollConn) h1WriteResponse(keepAlive bool) {
 	if c.tls {
 		addAltSvcHeader(&c.resp, c.worker.server)
 		plain := c.h1AppendResponse(c.plainBuf[:0], keepAlive)
-		if len(plain) > 0 {
-			c.writeBuf = c.sealTLSAppData(c.writeBuf, plain)
-		}
 		c.plainBuf = plain[:0]
+		c.sealOrHoldH1Plain(plain, keepAlive)
 		return
 	}
 	c.writeBuf = appendPlainResponseMode(&c.resp, c.writeBuf, keepAlive, true)
@@ -122,6 +120,9 @@ func (c *epollConn) epollProcessH1(srv *Server) int {
 		return epollActionDetached
 	}
 	c.compactH1ReadBuffer()
+	if c.bodyPaused {
+		c.shrinkPausedH1Buffers()
+	}
 	return epollActionNeedRead
 }
 
@@ -139,7 +140,9 @@ func (c *epollConn) epollTLSHTTP1(srv *Server) int {
 		return epollActionCloseAfterFlush
 	case h1StepDispatched:
 		c.h1OutEnd(out)
-		c.compactAppConsumed()
+		if !c.wsDelivering() {
+			c.compactAppConsumed()
+		}
 		if c.h1BodyWantsInput() {
 			return epollTLSContinue
 		}
@@ -168,6 +171,9 @@ func (c *epollConn) serveH1(srv *Server, out []byte) ([]byte, int) {
 	}
 	if c.dispatching {
 		return out, h1StepDispatched
+	}
+	if c.bodyPaused {
+		return out, h1StepNeedInput
 	}
 	for len(c.h1Unread()) > 0 {
 		if c.h1PendingWrite(out) > c.worker.maxPendingWrite {
@@ -269,19 +275,25 @@ func (c *epollConn) serveH1(srv *Server, out []byte) ([]byte, int) {
 			if bodyEnd > maxRead {
 				return c.h1Reject(out, 413, "Payload Too Large"), h1StepClose
 			}
+			if c.h1DeferBody(srv, contentLength) {
+				return out, h1StepNeedInput
+			}
 			if !c.reserveH1BodyBudget(srv, min(len(data), bodyEnd)-headerEnd) {
 				return c.h1Reject(out, 503, "Request Body Capacity Exhausted"), h1StepClose
 			}
 			if bodyEnd > len(data) {
-				if !c.tls && c.h1Off+bodyEnd > cap(c.readBuf) {
-					c.compactH1ReadBuffer()
-				}
+				c.reserveH1BodyRead(bodyEnd, maxRead)
 				c.deadline = c.h1BodyReadDeadline()
 				return c.h1Continue(out), h1StepNeedInput
 			}
-			c.reqBodyCopy = append(c.reqBodyCopy[:0], data[headerEnd:bodyEnd]...)
-			c.req.Body = c.reqBodyCopy
-			consumed = bodyEnd
+			if c.handsOverH1Body(contentLength) {
+				c.req.Body = c.handOverH1Body(data, headerEnd, bodyEnd)
+				consumed = 0
+			} else {
+				c.reqBodyCopy = append(c.reqBodyCopy[:0], data[headerEnd:bodyEnd]...)
+				c.req.Body = c.reqBodyCopy
+				consumed = bodyEnd
+			}
 		}
 
 		c.h1BodyDeadline = 0
@@ -379,8 +391,12 @@ func (c *epollConn) runH1(inline bool) {
 	handler, route := c.h1Handler, c.h1Route
 	c.h1Handler, c.h1Route = nil, nil
 	var start int64
-	if route != nil {
+	var inlineID uintptr
+	if route != nil || inline {
 		start = turbo.Now()
+	}
+	if inline {
+		inlineID = c.h1InlineRoute
 	}
 	returned := false
 	defer func() {
@@ -394,9 +410,12 @@ func (c *epollConn) runH1(inline bool) {
 			srv.Router.observeDemoted(route, turbo.Since(start))
 		}
 		if inline {
+			w.observeInlineRun(inlineID, c.h1InlineSeq, start, r == nil && !returned)
 			w.endInlineHandler(&c.h1InlineSeq, r == nil && !returned)
 		}
-		w.pushH1Done(c)
+		if exited := r == nil && !returned; !inline || exited {
+			w.pushH1Done(c)
+		}
 	}()
 	switch {
 	case handler != nil:
@@ -430,6 +449,10 @@ func (c *epollConn) finishH1TakenOver() {
 
 func (c *epollConn) finishH1Dispatch(w *epollWorker, gen uint32, reqClose bool) {
 	c.req.finishContext()
+	if len(c.heldPlain) > 0 && !c.h1FinishesOnLoop() {
+		c.sealHeldPlain()
+		w.markFlush(c)
+	}
 	if c.h1EndBodyStream() || w.server.shuttingDown.Load() {
 		reqClose = true
 	}

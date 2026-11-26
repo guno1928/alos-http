@@ -8,12 +8,16 @@ import (
 	"unsafe"
 
 	"github.com/guno1928/alosmap"
+	"github.com/guno1928/turbo"
 )
 
 const (
 	inlineSlowRun           = 2 * time.Millisecond
 	inlineRepromoteRuns     = 256
 	inlineRepromoteMaxShift = 12
+	inlineDemoteStalls      = 8
+	inlineDemoteStallWindow = 250 * time.Millisecond
+	inlineDemoteSlowRun     = 100 * time.Millisecond
 )
 
 type inlineRoute struct {
@@ -21,6 +25,17 @@ type inlineRoute struct {
 	structural atomic.Bool
 	demotions  atomic.Int32
 	fastRuns   atomic.Int64
+	stalls     atomic.Int32
+	stallStart atomic.Int64
+}
+
+func (st *inlineRoute) recordStall(now int64) bool {
+	if now-st.stallStart.Load() > int64(inlineDemoteStallWindow) {
+		st.stallStart.Store(now)
+		st.stalls.Store(1)
+		return inlineDemoteStalls <= 1
+	}
+	return st.stalls.Add(1) >= inlineDemoteStalls
 }
 
 func (rt *Route) Inline() *Route {
@@ -89,6 +104,19 @@ func (r *Router) inlineRouteState(id uintptr) *inlineRoute {
 
 func (r *Router) demoteInline(id uintptr, structural bool) {
 	st := r.inlineRouteState(id)
+	if !structural && !st.recordStall(turbo.UnixNano()) {
+		return
+	}
+	r.markDemoted(st, structural)
+}
+
+func (r *Router) observeHandedOff(id uintptr, elapsed time.Duration, exited bool) {
+	if exited || elapsed >= inlineDemoteSlowRun {
+		r.markDemoted(r.inlineRouteState(id), false)
+	}
+}
+
+func (r *Router) markDemoted(st *inlineRoute, structural bool) {
 	if structural {
 		st.structural.Store(true)
 	}

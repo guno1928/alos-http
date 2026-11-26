@@ -365,6 +365,8 @@ func (c *epollConn) epollTLSDecryptToApp(srv *Server) (int, bool) {
 		return epollActionCloseAfterFlush, false
 	}
 	gotData := false
+	batchFull := false
+	stopAfterHeadRecord := len(c.appBuf) == 0 && c.h1DecryptAwaitsHead()
 	for {
 		ct, payload, totalLen, ok, err := nextTLSRecord(c.cipherInput())
 		if err != nil {
@@ -374,6 +376,10 @@ func (c *epollConn) epollTLSDecryptToApp(srv *Server) (int, bool) {
 			break
 		}
 		if gotData && (ct != tlsRecAppData || len(payload) > srv.effectiveReadCap()-len(c.appBuf)) {
+			break
+		}
+		if gotData && (c.h2DecryptBatchFull() || stopAfterHeadRecord) {
+			batchFull = true
 			break
 		}
 		var kind tlsAppRecord
@@ -409,6 +415,7 @@ func (c *epollConn) epollTLSDecryptToApp(srv *Server) (int, bool) {
 			}
 			c.consumeCipher(totalLen)
 			c.tlsUselessRecords = 0
+			stopAfterHeadRecord = stopAfterHeadRecord && !gotData && len(c.appBuf) >= tlsH1HeadRecordMinBytes
 			gotData = true
 			continue
 		}
@@ -417,10 +424,22 @@ func (c *epollConn) epollTLSDecryptToApp(srv *Server) (int, bool) {
 		}
 	}
 	if gotData {
-		c.settleCipher()
+		if !batchFull {
+			c.settleCipher()
+		}
 		return epollTLSContinue, true
 	}
 	return epollActionNeedRead, false
+}
+
+func (c *epollConn) h2DecryptBatchFull() bool {
+	return c.phase == tlsConnPhaseH2Native && len(c.appBuf) >= tlsH2DecryptBatchBytes
+}
+
+const tlsH1HeadRecordMinBytes = 4 << 10
+
+func (c *epollConn) h1DecryptAwaitsHead() bool {
+	return c.phase == tlsConnPhaseApplication && c.h1BodyAdmitted == 0 && c.h1BodyAccounted == 0 && !c.dispatching && c.loopParsesReadBuf()
 }
 
 func (c *epollConn) openTLS13AppRecord(ct byte, payload []byte) (tlsAppRecord, []byte, tlsAlert) {
@@ -499,6 +518,10 @@ func (c *epollConn) epollTLSApplication(srv *Server) int {
 		if len(c.appBuf) > 0 {
 			if act := c.epollTLSHTTP1(srv); act != epollTLSContinue {
 				return act
+			}
+			if c.bodyPaused {
+				c.shrinkPausedH1Buffers()
+				return epollActionNeedRead
 			}
 		}
 		action, gotData := c.epollTLSDecryptToApp(srv)

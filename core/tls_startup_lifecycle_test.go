@@ -42,7 +42,10 @@ func (h *startupHookHandler) Handle(_ context.Context, r slog.Record) error {
 func (h *startupHookHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *startupHookHandler) WithGroup(string) slog.Handler      { return h }
 
-func startupTestConfig(addr, httpAddr string, hooks map[string]func()) Config {
+func startupTestConfig(t testing.TB, addr, httpAddr string, hooks map[string]func()) Config {
+	t.Helper()
+	previousLibLogger := libLogger.Load()
+	t.Cleanup(func() { libLogger.Store(previousLibLogger) })
 	return Config{
 		Addr:          addr,
 		HTTPAddr:      httpAddr,
@@ -70,7 +73,7 @@ func startupHandshake(addr string) error {
 func TestHTTPSListeningLoggedOnlyWhenServing(t *testing.T) {
 	addr := freeLoopbackAddr(t)
 	handshakeErr := make(chan error, 1)
-	srv := New(startupTestConfig(addr, "-", map[string]func(){
+	srv := New(startupTestConfig(t, addr, "-", map[string]func(){
 		"HTTPS listening": func() { handshakeErr <- startupHandshake(addr) },
 	}))
 	served := make(chan error, 1)
@@ -92,7 +95,7 @@ func TestHTTPSPortHeldThroughTLSStartup(t *testing.T) {
 	addr := freeLoopbackAddr(t)
 	httpAddr := freeLoopbackAddr(t)
 	stealErr := make(chan error, 1)
-	srv := New(startupTestConfig(addr, httpAddr, map[string]func(){
+	srv := New(startupTestConfig(t, addr, httpAddr, map[string]func(){
 		"HTTP redirect listening": func() {
 			ln, err := net.Listen("tcp4", addr)
 			if err == nil {
@@ -148,7 +151,7 @@ func TestTLSStartupLateFailureReleasesResources(t *testing.T) {
 func runLateFailureChild(t *testing.T, listeners int) {
 	addr := freeLoopbackAddr(t)
 	httpAddr := freeLoopbackAddr(t)
-	cfg := startupTestConfig(addr, httpAddr, nil)
+	cfg := startupTestConfig(t, addr, httpAddr, nil)
 	cfg.Listeners = listeners
 	srv := New(cfg)
 	var original unix.Rlimit
@@ -230,7 +233,7 @@ func fdLimitLeavingFreeSlots(t *testing.T, free int) uint64 {
 
 func TestShutdownDuringTLSStartupIsRaceFree(t *testing.T) {
 	for _, delay := range []time.Duration{0, time.Millisecond, 5 * time.Millisecond, 25 * time.Millisecond} {
-		srv := New(startupTestConfig(freeLoopbackAddr(t), "-", nil))
+		srv := New(startupTestConfig(t, freeLoopbackAddr(t), "-", nil))
 		served := make(chan error, 1)
 		go func() { served <- srv.ListenAndServeTLS() }()
 		turbo.Sleep(delay)

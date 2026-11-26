@@ -26,6 +26,8 @@ const (
 	epollNotSentLowat         = 8192
 	epollWorkerBufStackMax    = 256
 	epollWorkerWriteBufMaxCap = 16 << 10
+	epollReadScratchCap       = 64 << 10
+	epollReadRebaseMax        = epollReadScratchCap / 2
 )
 
 const (
@@ -47,6 +49,11 @@ type epollConn struct {
 	outArmed      bool
 	outRegistered bool
 	readScratch   bool
+	readMustGrow  bool
+	bodyPaused    bool
+	readDeferred  bool
+	deferredHup   bool
+	bodyForce     bool
 	tls           bool
 	tlsVersion    uint16
 	dispatching   bool
@@ -83,6 +90,7 @@ type epollConn struct {
 	h1DispatchClose bool
 	h1DispatchFast  bool
 	h1InlineSeq     uint64
+	h1InlineRoute   uintptr
 	h1Handler       HandlerFunc
 	h1Route         *inlineRoute
 	h1AsyncFn       func()
@@ -104,6 +112,7 @@ type epollConn struct {
 	appReader    *TrafficAEAD
 	appWriter    *TrafficAEAD
 	plainBuf     []byte
+	heldPlain    []byte
 	appBuf       []byte
 	appBufOff    int
 	clientHello  *ParsedClientHello
@@ -123,6 +132,10 @@ type epollConn struct {
 
 	reqBodyCopy     []byte
 	h1BodyAccounted int64
+	h1BodyAdmitted  int64
+	h1BodyBudgeted  bool
+	bodyPausedAt    int64
+	bodyWant        int64
 	h1BodyDeadline  int64
 	chunkScanPos    int
 	h2GoingAway     bool
@@ -249,6 +262,7 @@ func (p *epollConnPool) recycle(c *epollConn) {
 		releaseEpollReadBuf(c.readBuf)
 	}
 	c.readScratch = false
+	c.readMustGrow = false
 	c.readBuf = nil
 	releaseIOBuf(c.writeBuf)
 	c.writeBuf = nil
@@ -256,6 +270,8 @@ func (p *epollConnPool) recycle(c *epollConn) {
 	c.appBuf = nil
 	releaseIOBuf(c.plainBuf)
 	c.plainBuf = nil
+	releaseIOBuf(c.heldPlain)
+	c.heldPlain = nil
 	c.reqBodyCopy = shrinkEpollBuf(c.reqBodyCopy)
 	c.releaseH1BodyBudget()
 	c.req.Body = nil
@@ -285,13 +301,20 @@ func (c *epollConn) reserveH1BodyBudget(srv *Server, received int) bool {
 }
 
 func (c *epollConn) releaseH1BodyBudget() {
-	if c.h1BodyAccounted <= 0 {
+	accounted, admitted := c.h1BodyAccounted, c.h1BodyAdmitted
+	c.h1BodyAccounted = 0
+	c.h1BodyAdmitted = 0
+	c.h1BodyBudgeted = false
+	if c.worker == nil || c.worker.server == nil {
 		return
 	}
-	if c.worker != nil && c.worker.server != nil {
-		c.worker.server.releaseBodyBytes(c.h1BodyAccounted)
+	srv := c.worker.server
+	if accounted > 0 {
+		srv.releaseBodyBytes(accounted)
 	}
-	c.h1BodyAccounted = 0
+	if admitted > 0 {
+		srv.releaseAdmittedBody(admitted)
+	}
 }
 
 func (p *epollConnPool) shrinkOne() {
@@ -321,75 +344,83 @@ func (p *epollConnPool) shrinkOne() {
 }
 
 type epollWorker struct {
-	server          *Server
-	bytesIn         uint64
-	bytesOut        uint64
-	reqs            uint64
-	acceptedConns   uint64
-	epfd            int
-	listenerFD      int
-	wakeFd          int
-	coreID          int
-	spawned         int
-	tlsMode         bool
-	conns           []*epollConn
-	pool            epollConnPool
-	events          []unix.EpollEvent
-	taskCh          chan func(*epollWorker)
-	handlers        *handlerPool
-	taskPending     atomic.Bool
-	h1Done          atomic.Pointer[epollConn]
-	h2Done          atomic.Pointer[H2Stream]
-	takeoverUnpins  atomic.Pointer[epollConn]
-	parked          atomic.Bool
-	wakeBuf         [8]byte
-	flushList       []*epollConn
-	h2FinishScratch []byte
-	h2Direct        h2DirectScratch
-	readTO          int64
-	headerTO        int64
-	handshakeTO     int64
-	writeTO         int64
-	idleTO          int64
-	maxHeaderSize   int
-	maxBodySize     int64
-	streamBodyAbove int64
-	limitsGen       uint64
-	discardBuf      []byte
-	maxPendingWrite int
-	lastSweep       int64
-	acceptResumeAt  int64
-	acceptBackoff   time.Duration
-	draining        bool
-	drainExpired    bool
-	be              beLoop
-	beCfg           fpConfig
-	exFree          *Exchange
-	pxFree          *proxyExchange
-	beScratch       []byte
-	hdrStrings      [][2]string
-	sendIov         [2]unix.Iovec
-	sendMsg         unix.Msghdr
-	acceptAddr      unix.RawSockaddrAny
-	acceptAddrLen   uint32
-	sockoptInherit  uint8
-	promote         promoteArena
-	readBufs        epollBufStack
-	writeBufs       epollBufStack
-	readScratchBuf  []byte
-	wsWake          atomic.Pointer[wsLoopConn]
-	wsLive          int
-	inlineRun       atomic.Uint64
-	inlineSeq       uint64
-	inlineRoute     uintptr
-	inlineQ         []inlineTask
-	inlineHead      int
-	inlineDeadline  int64
-	inlineSeen      uint64
-	inlineAll       bool
-	inlineRan       bool
-	resumed         bool
-	loopErr         chan<- error
+	server            *Server
+	bytesIn           uint64
+	bytesOut          uint64
+	reqs              uint64
+	acceptedConns     uint64
+	epfd              int
+	listenerFD        int
+	wakeFd            int
+	coreID            int
+	spawned           int
+	tlsMode           bool
+	conns             []*epollConn
+	pool              epollConnPool
+	events            []unix.EpollEvent
+	taskCh            chan func(*epollWorker)
+	handlers          *handlerPool
+	taskPending       atomic.Bool
+	h1Done            atomic.Pointer[epollConn]
+	h2Done            atomic.Pointer[H2Stream]
+	takeoverUnpins    atomic.Pointer[epollConn]
+	parked            atomic.Bool
+	wakeBuf           [8]byte
+	flushList         []*epollConn
+	h2FinishScratch   []byte
+	h2Direct          h2DirectScratch
+	readTO            int64
+	headerTO          int64
+	handshakeTO       int64
+	writeTO           int64
+	idleTO            int64
+	maxHeaderSize     int
+	maxBodySize       int64
+	streamBodyAbove   int64
+	limitsGen         uint64
+	discardBuf        []byte
+	maxPendingWrite   int
+	lastSweep         int64
+	acceptResumeAt    int64
+	acceptBackoff     time.Duration
+	draining          bool
+	drainExpired      bool
+	be                beLoop
+	beCfg             fpConfig
+	exFree            *Exchange
+	pxFree            *proxyExchange
+	beScratch         []byte
+	hdrStrings        [][2]string
+	sendIov           [2]unix.Iovec
+	sendMsg           unix.Msghdr
+	acceptAddr        unix.RawSockaddrAny
+	acceptAddrLen     uint32
+	sockoptInherit    uint8
+	promote           promoteArena
+	readBufs          epollBufStack
+	writeBufs         epollBufStack
+	sealBufs          [sealBufClassCount]epollBufStack
+	readScratchBuf    []byte
+	readScratchUser   *epollConn
+	pausedBodies      []epollConnRef
+	pausedBodiesSpare []epollConnRef
+	deferredReads     []epollConnRef
+	wsWake            atomic.Pointer[wsLoopConn]
+	wsLive            int
+	inlineRun         atomic.Uint64
+	inlineSeq         uint64
+	inlineRoute       uintptr
+	inlineQ           []inlineTask
+	inlineHead        int
+	inlineDeadline    int64
+	inlineSpillAt     int64
+	inlineSeen        uint64
+	inlineAll         bool
+	inlineRan         bool
+	inlineCarried     bool
+	inlineCarryCap    int
+	resumed           bool
+	loopErr           chan<- error
 }
 
 // ListenAndServeEpollH2 listens on addr and serves plain HTTP/1.1 and
@@ -878,7 +909,7 @@ func (w *epollWorker) loop() error {
 		}
 		resumed = false
 		w.refreshLimits()
-		w.inlineDeadline = turbo.Now() + int64(inlineBatchBudget)
+		w.startInlineSpillWindow()
 		tasksPending := false
 		for i := 0; i < n; i++ {
 			fd := int(w.events[i].Fd)
@@ -906,22 +937,30 @@ func (w *epollWorker) loop() error {
 		if tasksPending {
 			_, _ = unix.Read(w.wakeFd, w.wakeBuf[:])
 		}
-		for round := 0; round < epollDispatchRounds && (tasksPending || w.spawned > 0 || w.inlineRan || w.taskPending.Load() || w.inlinePending()); round++ {
+		w.startInlineBudget()
+		for round := 0; round < epollDispatchRounds && (tasksPending || w.spawned > 0 || w.inlineRan || w.taskPending.Load() || w.inlineRunnable()); round++ {
 			tasksPending = false
 			if w.spawned > 0 || w.inlineRan {
 				w.spawned = 0
 				w.inlineRan = false
 				w.yieldToHandlers()
 			}
-			if w.inlinePending() {
+			if w.inlineRunnable() {
+				runsHandlers := w.inlineQueueRunsHandlers()
 				if !w.runInlineQueue() {
 					return errEpollLoopHandedOff
 				}
-				w.inlineRan = true
+				w.inlineRan = runsHandlers
 			}
 			if w.taskPending.Load() {
 				w.drainTasks()
 			}
+		}
+		if len(w.pausedBodies) > 0 {
+			w.resumePausedBodies()
+		}
+		if len(w.deferredReads) > 0 {
+			w.resumeDeferredReads()
 		}
 		if len(w.flushList) > 0 {
 			w.flushPending()
@@ -948,6 +987,9 @@ func (w *epollWorker) waitEvents() (int, error) {
 	}
 	if w.draining {
 		waitMs = min(waitMs, epollDrainPollMs)
+	}
+	if len(w.pausedBodies) > 0 {
+		waitMs = min(waitMs, bodyAdmissionPollMs)
 	}
 	w.parked.Store(true)
 	if w.taskPending.Load() || w.inlinePending() {
@@ -1122,8 +1164,12 @@ func (w *epollWorker) sweepDeadlines() {
 			w.closeConn(c)
 			continue
 		}
-		if c.holdsIdleBuffers() && now-(c.deadline-w.idleTO) >= int64(epollSweepIntervalMs)*1_000_000 {
+		idleForSweep := now-(c.deadline-w.idleTO) >= int64(epollSweepIntervalMs)*1_000_000
+		if idleForSweep && c.holdsIdleBuffers() {
 			w.releaseIdleBuffers(c)
+		}
+		if idleForSweep && c.holdsIdleBodies() {
+			c.releaseIdleBodies()
 		}
 	}
 }
@@ -1199,7 +1245,11 @@ func (c *epollConn) outputSettled() bool {
 }
 
 func (c *epollConn) holdsIdleBuffers() bool {
-	return (c.readBuf != nil || c.writeBuf != nil) && c.deadline != 0 && !c.closeAfter && !c.lingering && c.idleDrained() && !c.tlsAppPending() &&
+	return (c.readBuf != nil || c.writeBuf != nil) && c.idleSettled()
+}
+
+func (c *epollConn) idleSettled() bool {
+	return c.deadline != 0 && !c.closeAfter && !c.lingering && c.idleDrained() && !c.tlsAppPending() &&
 		c.proxyEx == nil && c.pausedBackend == nil && c.h1Body == nil && c.h1Stream == nil && !c.takeoverPinned && !c.takeoverParked && c.ws == nil
 }
 
@@ -1406,6 +1456,10 @@ func epollRemoteAddr(rsa *unix.RawSockaddrAny) string {
 }
 
 func (w *epollWorker) readable(c *epollConn, peerClosed bool) {
+	if w.inlineBacklogged() {
+		w.deferRead(c, peerClosed)
+		return
+	}
 	for w.readOnce(c, peerClosed) {
 	}
 }
@@ -1426,6 +1480,10 @@ func (w *epollWorker) readOnce(c *epollConn, peerClosed bool) (readAgain bool) {
 		c.readPending = true
 		return false
 	}
+	if c.bodyPaused {
+		c.readPending = true
+		return false
+	}
 	if c.dispatching && !c.h1BodyWantsInput() {
 		c.readPending = true
 		if peerClosed {
@@ -1434,13 +1492,7 @@ func (w *epollWorker) readOnce(c *epollConn, peerClosed bool) (readAgain bool) {
 		return false
 	}
 	c.readPending = false
-	if c.readBuf == nil {
-		if w.canBorrowReadScratch(c) {
-			c.readBuf, c.readScratch = w.readScratch(), true
-		} else {
-			c.readBuf = w.acquireReadBuf()
-		}
-	}
+	w.prepareReadBuf(c)
 	if c.writeBuf == nil {
 		c.writeBuf = w.acquireWriteBuf()
 	}
@@ -1457,6 +1509,9 @@ func (w *epollWorker) readOnce(c *epollConn, peerClosed bool) (readAgain bool) {
 						bufferFull = true
 						break
 					}
+				} else if c.readN > 0 && !c.readMustGrow && c.servicesBeforeGrowing() {
+					bufferFull = true
+					break
 				} else {
 					grown, ok := growPlainReadBuffer(c.readBuf[:c.readN], plainReadMinFree, maxRead)
 					if !ok {
@@ -1464,6 +1519,7 @@ func (w *epollWorker) readOnce(c *epollConn, peerClosed bool) (readAgain bool) {
 						break
 					}
 					c.readBuf, c.readScratch = grown[:cap(grown)], false
+					c.readMustGrow = false
 				}
 			}
 		}
@@ -1509,24 +1565,88 @@ func (w *epollWorker) readOnce(c *epollConn, peerClosed bool) (readAgain bool) {
 	}
 	fullAt := c.bufferedInput()
 	w.serviceBuffered(c, closed, peerClosed)
-	if c.readScratch {
+	readAgain = w.readAgainAfterService(c, closed, bufferFull, fullAt)
+	if c.readScratch && !readAgain {
 		w.settleReadScratch(c)
 	}
+	return readAgain
+}
+
+func (w *epollWorker) readAgainAfterService(c *epollConn, closed, bufferFull bool, fullAt int) bool {
 	if w.abortStarvedBody(c) {
 		return false
 	}
 	if !bufferFull || closed || c.fd < 0 || c.lingering {
 		return false
 	}
-	if c.dispatching || c.tunnelPaused {
+	if c.dispatching || c.tunnelPaused || c.bodyPaused {
 		c.readPending = true
 		return false
 	}
-	if c.bufferedInput() < fullAt {
+	if c.bufferedInput() < fullAt || cap(c.readBuf)-c.readN >= plainReadMinFree {
+		return true
+	}
+	if !c.readMustGrow && c.servicesBeforeGrowing() {
+		c.readMustGrow = true
 		return true
 	}
 	w.closeConn(c)
 	return false
+}
+
+func (c *epollConn) loopParsesReadBuf() bool {
+	return c.ws == nil && c.h1In == nil && c.proxyEx == nil && c.tunnelBE == nil
+}
+
+func (c *epollConn) servicesBeforeGrowing() bool {
+	return c.loopParsesReadBuf() && (!c.tls || c.drainsReadBufInPlace())
+}
+
+func (c *epollConn) drainsReadBufInPlace() bool {
+	if !c.loopParsesReadBuf() {
+		return false
+	}
+	if c.tls {
+		return c.phase == tlsConnPhaseApplication || c.phase == tlsConnPhaseH2Native
+	}
+	return c.protocol == plainConnProtoH2
+}
+
+func (w *epollWorker) prepareReadBuf(c *epollConn) {
+	if c.readScratch {
+		return
+	}
+	if c.readBuf == nil {
+		if w.canBorrowReadScratch(c) {
+			w.borrowReadScratch(c)
+		} else {
+			c.readBuf = w.acquireReadBuf()
+		}
+		return
+	}
+	if !c.drainsReadBufInPlace() || !w.readScratchFree() {
+		return
+	}
+	if !c.tls {
+		c.compactH2ReadBuffer(true)
+	}
+	if c.readN > epollReadRebaseMax {
+		return
+	}
+	owned := c.readBuf
+	w.borrowReadScratch(c)
+	copy(c.readBuf, owned[:c.readN])
+	w.releaseReadBuf(owned)
+}
+
+func (w *epollWorker) readScratchFree() bool {
+	user := w.readScratchUser
+	return user == nil || !user.readScratch
+}
+
+func (w *epollWorker) borrowReadScratch(c *epollConn) {
+	c.readBuf, c.readScratch = w.readScratch(), true
+	w.readScratchUser = c
 }
 
 // resumeConn continues a connection after an asynchronous dispatch. A read
@@ -1548,13 +1668,19 @@ func (w *epollWorker) resumeConn(c *epollConn) {
 }
 
 func (w *epollWorker) canBorrowReadScratch(c *epollConn) bool {
+	if !w.readScratchFree() {
+		return false
+	}
+	if c.drainsReadBufInPlace() {
+		return true
+	}
 	return !c.tls && c.ws == nil && (c.protocol == plainConnProtoH1 || c.protocol == plainConnProtoUnknown) && c.h1In == nil && c.proxyEx == nil && c.tunnelBE == nil &&
 		w.server.proxy.Load() == nil && w.server.httpRouter.Load() == nil
 }
 
 func (w *epollWorker) readScratch() []byte {
 	if w.readScratchBuf == nil {
-		w.readScratchBuf = make([]byte, epollReadBufCap)
+		w.readScratchBuf = make([]byte, epollReadScratchCap)
 	}
 	return w.readScratchBuf
 }
@@ -1562,6 +1688,17 @@ func (w *epollWorker) readScratch() []byte {
 func (w *epollWorker) settleReadScratch(c *epollConn) {
 	if c.fd < 0 {
 		c.readBuf, c.readScratch = nil, false
+		return
+	}
+	if c.tls || c.protocol == plainConnProtoH2 {
+		if !c.tls {
+			c.compactH2ReadBuffer(true)
+		}
+		if c.readN == 0 {
+			c.readBuf, c.readScratch = nil, false
+			return
+		}
+		c.ownReadBuf(w)
 		return
 	}
 	if c.readN == c.h1Off && c.h1In == nil {
@@ -1583,6 +1720,7 @@ func (c *epollConn) ownReadBuf(w *epollWorker) {
 }
 
 func (w *epollWorker) dropReadBuf(c *epollConn) {
+	c.readMustGrow = false
 	if c.readScratch {
 		c.readScratch = false
 	} else {
@@ -1669,6 +1807,10 @@ func (w *epollWorker) releaseIdleBuffers(c *epollConn) {
 		w.releaseWriteBuf(c.plainBuf)
 		c.plainBuf = nil
 	}
+	if c.heldPlain != nil && len(c.heldPlain) == 0 {
+		w.releaseWriteBuf(c.heldPlain)
+		c.heldPlain = nil
+	}
 	c.reqBodyCopy = shrinkEpollBuf(c.reqBodyCopy)
 	c.req.Body = nil
 	c.resp.resetFastH1()
@@ -1722,6 +1864,9 @@ func (w *epollWorker) releaseWriteBuf(b []byte) {
 	if cap(b) >= epollIOBufCap && cap(b) <= epollWorkerWriteBufMaxCap && w.writeBufs.push(b) {
 		return
 	}
+	if w.releaseSealBuf(b) {
+		return
+	}
 	releaseIOBuf(b)
 }
 
@@ -1768,6 +1913,9 @@ const epollMaxPendingWriteDefault = 8 << 20
 func (w *epollWorker) flush(c *epollConn) bool {
 	if c.lingering {
 		return false
+	}
+	if len(c.heldPlain) > 0 {
+		c.sealHeldPlain()
 	}
 	if c.closeAfter {
 		c.coalesceCloseNotify()
@@ -1956,6 +2104,9 @@ func (w *epollWorker) closeConn(c *epollConn) {
 	c.tlsUselessRecords = 0
 	c.cipherOff = 0
 	c.h2GoingAway = false
+	c.resetBodyAdmission()
+	c.readDeferred, c.deferredHup = false, false
+	c.heldPlain = c.heldPlain[:0]
 	c.appBufOff = 0
 	if c.appBuf != nil {
 		c.appBuf = c.appBuf[:0]

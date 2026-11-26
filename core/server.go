@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/guno1928/alosmap"
+	"github.com/guno1928/turbo"
 )
 
 var timeNow = time.Now
@@ -653,11 +654,15 @@ type Server struct {
 	wakersMu          sync.Mutex
 	wakers            map[shutdownWaker]struct{}
 	inlineWatch       inlineWatchdog
+	bodyAdmissionWait int64
+	inlineReadGate    int
 	connBandwidthOn   bool
 	globalLimiter     *GlobalLimiter
 	_                 [CacheLineSize]byte
 	activeReqs        atomic.Int64
 	inFlightBodyBytes atomic.Int64
+	admittedBodyBytes atomic.Int64
+	lastBodyRelease   atomic.Int64
 	_                 [CacheLineSize - 8]byte
 	fastDispatch      atomic.Bool
 	plainRootFast     atomic.Pointer[plainRootFastResponse]
@@ -1455,7 +1460,66 @@ func (s *Server) releaseBodyBytes(n int64) {
 	}
 }
 
+func (s *Server) bodyAdmissionSize(declared int64, received int) int64 {
+	if declared <= 0 || s.limits.Load().bodyTooLarge(declared) {
+		return int64(received)
+	}
+	return declared
+}
+
+func (s *Server) admitBody(n int64, force bool) bool {
+	if n <= 0 || s.config.MaxInFlightBodyBytes < 0 {
+		return true
+	}
+	if force {
+		s.admittedBodyBytes.Add(n)
+		return true
+	}
+	limit := s.config.MaxInFlightBodyBytes
+	for {
+		used := s.admittedBodyBytes.Load()
+		if used > 0 && n > limit-used {
+			return false
+		}
+		if s.admittedBodyBytes.CompareAndSwap(used, used+n) {
+			return true
+		}
+	}
+}
+
+func (s *Server) releaseAdmittedBody(n int64) {
+	if n <= 0 || s.config.MaxInFlightBodyBytes < 0 {
+		return
+	}
+	s.admittedBodyBytes.Add(-n)
+	if now := turbo.UnixNano(); now-s.lastBodyRelease.Load() >= bodyReleaseStampEveryNs {
+		s.lastBodyRelease.Store(now)
+	}
+}
+
+func (s *Server) bodyAdmissionStalled(now int64) bool {
+	return now-s.lastBodyRelease.Load() >= s.bodyAdmissionMaxWait()
+}
+
+func (s *Server) bodyAdmissionMaxWait() int64 {
+	if s.bodyAdmissionWait > 0 {
+		return s.bodyAdmissionWait
+	}
+	return bodyAdmissionDefaultWaitNs
+}
+
+func (s *Server) bodyAdmissionFits(n int64) bool {
+	if s.config.MaxInFlightBodyBytes < 0 {
+		return true
+	}
+	used := s.admittedBodyBytes.Load()
+	return used <= 0 || n <= s.config.MaxInFlightBodyBytes-used
+}
+
 const (
+	bodyAdmissionDefaultWaitNs = int64(3 * time.Second)
+	bodyAdmissionHardWaitScale = 10
+	bodyReleaseStampEveryNs    = int64(time.Millisecond)
 	bodyBudgetConnShareDivisor = 8
 	bodyBudgetPressureDivisor  = 2
 	bodyBudgetAddPathMaxLimit  = 1 << 40

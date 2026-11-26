@@ -11,6 +11,9 @@ import (
 
 func (c *epollConn) epollProcessH2Frames(srv *Server) int {
 	st := &c.h2
+	if c.bodyPaused {
+		return epollActionNeedRead
+	}
 	if !st.prefaceReceived {
 		if c.readN-st.appBufOff < H2PrefaceLen {
 			return epollActionNeedRead
@@ -59,6 +62,9 @@ func (c *epollConn) epollProcessH2Frames(srv *Server) int {
 		}
 
 		closeConn := c.epollH2Frame(srv, frameType, frameFlags, streamID, payload)
+		if c.bodyPaused {
+			return epollActionNeedRead
+		}
 		st.appBufOff += totalLen
 		if closeConn {
 			return epollActionCloseAfterFlush
@@ -510,6 +516,10 @@ func (c *epollConn) epollH2Data(srv *Server, streamID uint32, frameFlags byte, p
 		c.writeBuf = appendH2GoAwayFrame(c.writeBuf, st.lastStreamID, H2ErrProtocol)
 		return true
 	}
+	stream := st.streams[streamID]
+	if stream != nil && len(payload) > 0 && c.h2DeferBody(srv, stream, len(payload)) {
+		return false
+	}
 	frameConsumed := len(payload)
 	consumed := int64(frameConsumed)
 	st.recvConnWindow -= consumed
@@ -520,7 +530,6 @@ func (c *epollConn) epollH2Data(srv *Server, streamID uint32, frameFlags byte, p
 	c.h2CreditConnWindow(uint32(frameConsumed))
 	payload, padOK := h2StripPadding(frameFlags, payload)
 
-	stream := st.streams[streamID]
 	if stream == nil {
 		if in := c.h2BodyIn[streamID]; in != nil {
 			if !padOK {
@@ -792,8 +801,12 @@ func (s *H2Stream) run(inline bool) {
 	handler, route := s.handler, s.route
 	s.handler, s.route = nil, nil
 	var start int64
-	if route != nil {
+	var inlineID uintptr
+	if route != nil || inline {
 		start = turbo.Now()
+	}
+	if inline {
+		inlineID = handlerIdentity(handler)
 	}
 	returned := false
 	defer func() {
@@ -807,6 +820,7 @@ func (s *H2Stream) run(inline bool) {
 			srv.Router.observeDemoted(route, turbo.Since(start))
 		}
 		if inline {
+			w.observeInlineRun(inlineID, s.inlineSeq, start, r == nil && !returned)
 			w.endInlineHandler(&s.inlineSeq, r == nil && !returned)
 		}
 		s.req.awaitH2Tunnel()
@@ -989,6 +1003,7 @@ func (c *epollConn) finishH2Dispatch(w *epollWorker, gen uint32, streamID uint32
 		}
 	} else {
 		st.sending[streamID] = stream
+		c.expireBodyPause()
 		c.h2SettleParked(w, streamID, stream)
 	}
 	w.markFlush(c)
@@ -1082,9 +1097,13 @@ func (c *epollConn) h2SealWindowed(w *epollWorker, stream *H2Stream, streamID ui
 	}
 	head = c.h2AppendResponseHead(head, stream, streamID, len(body))
 	frameLimit := min(st.dataFrameLimit(), h2SealedDataMax)
+	recordPayload := c.tlsRecordsPayload(h2SealRecordsPerDataFrame)
+	if pending := int(min(int64(len(body)-stream.respOff), int64(budget), stream.Window.Load(), st.connWindow)); pending > 0 {
+		out = ensureTailCap(out, h2SealReserve(len(head), pending, frameLimit))
+	}
 	mutable := stream.resp.ownsBodyBuffer(body)
 	for sent := 0; stream.respOff < len(body) && sent < budget; {
-		n, flags := c.h2DataChunk(stream, len(body), frameLimit)
+		n, flags := c.h2DataChunk(stream, len(body), min(frameLimit, h2RecordAlignedChunk(len(head), recordPayload)))
 		if n <= 0 {
 			break
 		}
@@ -1104,6 +1123,15 @@ func (c *epollConn) h2SealWindowed(w *epollWorker, stream *H2Stream, streamID ui
 		c.writeBuf, w.h2FinishScratch = out, head[:0]
 	}
 	return stream.respOff >= len(body)
+}
+
+func h2RecordAlignedChunk(prefix, recordPayload int) int {
+	return recordPayload - (prefix+h2FrameHeaderLen)%recordPayload
+}
+
+func h2SealReserve(headLen, pending, frameLimit int) int {
+	frames := (headLen+pending)/frameLimit + h2SealReserveSpareFrames
+	return headLen + pending + frames*(h2FrameHeaderLen+MaxRecordOverhead)
 }
 
 func (c *epollConn) h2AppendResponseHead(dst []byte, stream *H2Stream, streamID uint32, bodyLen int) []byte {

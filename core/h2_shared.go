@@ -24,6 +24,9 @@ const (
 	h2SealedDataMax     = MaxRecordPayload - 1 - h2FrameHeaderLen
 	h2DirectSealMinBody = H2DefaultMaxFrameSize
 
+	h2SealRecordsPerDataFrame = 1
+	h2SealReserveSpareFrames  = 2
+
 	h2StatusHeaderListTooLarge = 431
 )
 
@@ -56,6 +59,7 @@ type tlsWorkerH2State struct {
 	ctrlWindow   int64
 
 	peerGoingAway bool
+	bodyBacklog   bool
 	bodyReserved  atomic.Int64
 
 	encTable hpackEncTable

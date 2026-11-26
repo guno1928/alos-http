@@ -6,9 +6,12 @@ import (
 	"encoding/binary"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
+
+var wsSpilledDeliveries atomic.Uint64
 
 const (
 	wsOutHighWater     = 256 << 10
@@ -42,6 +45,12 @@ type wsLoopConn struct {
 	msg           []byte
 	ctrlN         int
 	ctrl          [wsMaxControlPayload]byte
+
+	delivering      bool
+	closeDeferred   bool
+	pendOp          byte
+	pendMsg         []byte
+	asyncDeliveryFn func()
 
 	wakeNext *wsLoopConn
 
@@ -134,6 +143,11 @@ func (c *epollConn) wsGrowReadBuf(maxRead int) bool {
 }
 
 func (w *epollWorker) wsAbandon(ev *wsLoopConn) {
+	w.wsRetire(ev)
+	wsDeliverClose(w.server, ev.ws, &ev.h)
+}
+
+func (w *epollWorker) wsRetire(ev *wsLoopConn) {
 	ev.mu.Lock()
 	ev.dead = true
 	ev.outbox = nil
@@ -143,7 +157,6 @@ func (w *epollWorker) wsAbandon(ev *wsLoopConn) {
 		w.server.perIPLimiter.release(ev.ipKey)
 		ev.ipKey = ""
 	}
-	wsDeliverClose(w.server, ev.ws, &ev.h)
 }
 
 func (w *epollWorker) wsTeardown(c *epollConn) {
@@ -152,11 +165,28 @@ func (w *epollWorker) wsTeardown(c *epollConn) {
 	c.tunnelPaused = false
 	w.wsLive--
 	ev.msg = nil
+	if ev.delivering {
+		ev.stopWrites()
+	}
 	if ev.ws.closed.CompareAndSwap(false, true) {
 		ev.ws.noteCloseCode(wsStatusAbnormal)
 		w.wsSendFinalClose(c)
 	}
-	w.wsAbandon(ev)
+	if !ev.delivering {
+		w.wsAbandon(ev)
+		return
+	}
+	ev.closeDeferred = true
+	if !c.tls {
+		c.readBuf = nil
+	}
+	w.wsRetire(ev)
+}
+
+func (ev *wsLoopConn) stopWrites() {
+	ev.mu.Lock()
+	ev.dead = true
+	ev.mu.Unlock()
 }
 
 func (w *epollWorker) wsSendFinalClose(c *epollConn) {
@@ -298,6 +328,12 @@ func (w *epollWorker) wsFlushOutbox(ev *wsLoopConn) {
 		ev.mu.Unlock()
 		return
 	}
+	if ev.delivering {
+		ev.mu.Lock()
+		ev.queued = false
+		ev.mu.Unlock()
+		return
+	}
 	if c.writeBuf == nil {
 		c.writeBuf = acquireIOBuf()
 	}
@@ -402,9 +438,12 @@ func (ev *wsLoopConn) takeOutbox(c *epollConn, out []byte, release bool) []byte 
 
 func (c *epollConn) wsServe(out []byte) ([]byte, int) {
 	ev := c.ws
+	if ev.delivering {
+		return out, h1StepDispatched
+	}
 	ev.holdWakes(c, out)
 	completed := false
-	for !ev.closing {
+	for !ev.closing && !ev.delivering {
 		if c.h1PendingWrite(out) > wsOutHighWater {
 			c.tunnelPaused = true
 			break
@@ -431,12 +470,14 @@ func (c *epollConn) wsServe(out []byte) ([]byte, int) {
 			out = ev.takeOutbox(c, out, false)
 		}
 	}
-	out = ev.takeOutbox(c, out, true)
+	out = ev.takeOutbox(c, out, !ev.delivering)
 	if completed {
 		ev.readDeadline = deadlineFrom(int64(ev.ws.readTimeout))
 	}
 	c.deadline = ev.deadline(c.outArmed)
 	switch {
+	case ev.delivering:
+		return out, h1StepDispatched
 	case ev.closing:
 		return out, h1StepClose
 	case c.tunnelPaused:
@@ -582,11 +623,84 @@ func (ev *wsLoopConn) finishMessage(assembled []byte) {
 	ev.msgCompressed = false
 	msg, err := ws.completeMessage(op, compressed, assembled)
 	if err == nil && ev.h.OnMessage != nil {
-		wsDeliverMessage(ev.w.server, ws, &ev.h, op, msg)
+		ev.queueDelivery(op, msg)
+		return
 	}
+	ev.recycleMsg()
+}
+
+func (ev *wsLoopConn) recycleMsg() {
 	if cap(ev.msg) > wsRetainedMsgLimit {
 		ev.msg = nil
 	} else {
 		ev.msg = ev.msg[:0]
 	}
+}
+
+func (c *epollConn) wsDelivering() bool {
+	return c.ws != nil && c.ws.delivering
+}
+
+func (ev *wsLoopConn) queueDelivery(op byte, msg []byte) {
+	c := ev.c
+	ev.delivering = true
+	ev.pendOp, ev.pendMsg = op, msg
+	c.dispatching = true
+	c.inFlight++
+	ev.w.inlineQ = append(ev.w.inlineQ, inlineTask{ws: ev})
+}
+
+func (w *epollWorker) runWSInline(ev *wsLoopConn) bool {
+	seq := w.beginInlineRun(0)
+	wsDeliverMessage(w.server, ev.ws, &ev.h, ev.pendOp, ev.pendMsg)
+	if !w.inlineRun.CompareAndSwap(seq, 0) {
+		w.postTask(ev.endDeliveryTask)
+		return false
+	}
+	w.endWSDelivery(ev)
+	return true
+}
+
+func (ev *wsLoopConn) endDeliveryTask(w *epollWorker) {
+	w.endWSDelivery(ev)
+}
+
+func (ev *wsLoopConn) asyncDeliveryRunner() func() {
+	if ev.asyncDeliveryFn == nil {
+		ev.asyncDeliveryFn = ev.deliverAsync
+	}
+	return ev.asyncDeliveryFn
+}
+
+func (ev *wsLoopConn) deliverAsync() {
+	w := ev.w
+	wsDeliverMessage(w.server, ev.ws, &ev.h, ev.pendOp, ev.pendMsg)
+	w.postTask(ev.endDeliveryTask)
+}
+
+func (w *epollWorker) endWSDelivery(ev *wsLoopConn) {
+	c := ev.c
+	ev.delivering = false
+	ev.pendMsg = nil
+	ev.recycleMsg()
+	c.inFlight--
+	if ev.closeDeferred {
+		ev.closeDeferred = false
+		wsDeliverClose(w.server, ev.ws, &ev.h)
+		if c.fd < 0 && c.inFlight == 0 {
+			w.pool.put(c)
+		}
+		return
+	}
+	c.dispatching = false
+	c.compactH1ReadBuffer()
+	c.compactAppConsumed()
+	if c.writeBuf == nil {
+		c.writeBuf = w.acquireWriteBuf()
+	}
+	c.h1OutEnd(ev.takeOutbox(c, c.h1OutBegin(), true))
+	if ev.closing {
+		c.closeAfter = true
+	}
+	w.resumeConn(c)
 }

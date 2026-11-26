@@ -40,6 +40,9 @@ func AcquireJSON() *JSON {
 // Example: data := j.Marshal(User{Name: "ada"})
 // Example: resp.Status(200).JSON(j.Marshal(map[string]int{"count": 3}))
 func (j *JSON) Marshal(v any) []byte {
+	if data, ok := appendJSONFast(nil, v); ok {
+		return data
+	}
 	data, err := sonic.Marshal(v)
 	if err != nil {
 		logger().Error("JSON marshal failed", "err", err)
@@ -52,7 +55,7 @@ const sonicDefaultEncodeOptions encoder.Options = 0
 
 func (j *JSON) MarshalInto(v any) ([]byte, error) {
 	j.Buf = j.Buf[:0]
-	if err := encoder.EncodeInto(&j.Buf, v, sonicDefaultEncodeOptions); err != nil {
+	if err := encodeJSONInto(&j.Buf, v); err != nil {
 		j.Buf = j.Buf[:0]
 		return nil, err
 	}

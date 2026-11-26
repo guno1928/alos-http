@@ -26,7 +26,10 @@ func nextTLSRecord(buf []byte) (byte, []byte, int, bool, error) {
 	return ct, buf[5:totalLen], totalLen, true, nil
 }
 
-const tlsRecordHeaderLen = 5
+const (
+	tlsRecordHeaderLen     = 5
+	tlsH2DecryptBatchBytes = MaxRecordPayload
+)
 
 func ensureTailCap(dst []byte, need int) []byte {
 	if cap(dst)-len(dst) >= need {

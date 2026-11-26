@@ -5,8 +5,6 @@ package core
 import (
 	"strings"
 	"unsafe"
-
-	"github.com/bytedance/sonic/encoder"
 )
 
 // StreamWriter is the interface used for chunked and streaming HTTP responses
@@ -286,7 +284,7 @@ func (r *Response) JSONString(s string) *Response {
 //	_ = resp.JSONMarshal(map[string]any{"ok": true})
 func (r *Response) JSONMarshal(v any) error {
 	r.body = r.body[:0]
-	if err := encoder.EncodeInto(&r.body, v, sonicDefaultEncodeOptions); err != nil {
+	if err := encodeJSONInto(&r.body, v); err != nil {
 		r.Status(500).String("json marshal error")
 		return err
 	}

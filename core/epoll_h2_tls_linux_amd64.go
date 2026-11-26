@@ -4,6 +4,9 @@ package core
 
 func (c *epollConn) epollProcessH2FramesTLS(srv *Server) int {
 	st := &c.h2
+	if c.bodyPaused {
+		return epollActionNeedRead
+	}
 	if !st.prefaceReceived {
 		if len(c.appBuf)-c.appBufOff < H2PrefaceLen {
 			return epollActionNeedRead
@@ -59,6 +62,11 @@ func (c *epollConn) epollProcessH2FramesTLS(srv *Server) int {
 		}
 
 		closeConn := c.epollH2Frame(srv, frameType, frameFlags, streamID, payload)
+		if c.bodyPaused {
+			st.appBufOff = c.appBufOff
+			st.bodyBacklog = true
+			return epollActionNeedRead
+		}
 		c.appBufOff += totalLen
 		if closeConn {
 			return epollActionCloseAfterFlush

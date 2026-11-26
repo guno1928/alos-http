@@ -33,6 +33,7 @@ type H2Stream struct {
 	bodyOwner     *Server
 	bodyConn      *atomic.Int64
 	bodyAccounted int64
+	bodyAdmitted  int64
 
 	headerBuf []byte
 	endStream bool
@@ -66,12 +67,16 @@ type H2Stream struct {
 
 // Reset clears an H2Stream so it can be reused from a pool.
 func (s *H2Stream) Reset() {
-	if s.bodyOwner != nil && s.bodyAccounted > 0 {
-		s.bodyOwner.releaseConnBodyBytes(s.bodyConn, s.bodyAccounted)
+	if s.bodyOwner != nil {
+		if s.bodyAccounted > 0 {
+			s.bodyOwner.releaseConnBodyBytes(s.bodyConn, s.bodyAccounted)
+		}
+		s.bodyOwner.releaseAdmittedBody(s.bodyAdmitted)
 	}
 	s.bodyOwner = nil
 	s.bodyConn = nil
 	s.bodyAccounted = 0
+	s.bodyAdmitted = 0
 	s.ID = 0
 	if s.State.Load() != StreamIdle {
 		s.State.Store(StreamIdle)
@@ -92,7 +97,8 @@ func (s *H2Stream) Reset() {
 	} else {
 		s.Headers = s.Headers[:0]
 	}
-	s.Body = shrinkBuffer(s.Body, 4096)
+	s.recycleBody()
+	s.req.Body = nil
 	s.headerBuf = shrinkBuffer(s.headerBuf, 4096)
 	s.endStream = false
 	s.Trailers = nil
