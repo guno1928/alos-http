@@ -63,7 +63,7 @@ func (w *epollWorker) backendEvent(fd int, evs uint32) {
 // resumeRelayIfDrained re-arms a backend read side that was disarmed because
 // this client could not keep up with a relayed response.
 func (w *epollWorker) resumeRelayIfDrained(c *epollConn) {
-	if c.ws != nil && c.tunnelPaused {
+	if c.tunnelPaused && (c.ws != nil || c.h1PipelinePaused) {
 		w.wsResumeIfDrained(c)
 	}
 	bc := c.pausedBackend

@@ -176,8 +176,9 @@ func (c *epollConn) serveH1(srv *Server, out []byte) ([]byte, int) {
 		return out, h1StepNeedInput
 	}
 	for len(c.h1Unread()) > 0 {
-		if c.h1PendingWrite(out) > c.worker.maxPendingWrite {
-			return out, h1StepClose
+		if c.h1PendingWrite(out) > h1PipelineHighWater {
+			c.tunnelPaused, c.h1PipelinePaused = true, true
+			return out, h1StepDispatched
 		}
 		data := c.h1Unread()
 		if len(data) >= 2 && data[0] == '\r' && data[1] == '\n' {

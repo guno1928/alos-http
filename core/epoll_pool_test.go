@@ -119,3 +119,21 @@ func TestPool_BufShrinkOnPut(t *testing.T) {
 		t.Fatalf("oversized reqBodyCopy should be dropped on put, got cap=%d", cap(c.reqBodyCopy))
 	}
 }
+
+func TestPool_RecycleDropsRequestReferences(t *testing.T) {
+	p := &epollConnPool{batchSize: 4}
+	p.prewarm(4)
+	c := p.get()
+	c.req.Path = "/pinned"
+	c.req.Host = "pinned.example"
+	c.req.Headers = append(c.req.Headers, [2]string{"x-pad", "value"})
+	c.req.bodyStream = &BodyReader{}
+	p.recycle(c)
+	if c.req.Path != "" || c.req.Host != "" || len(c.req.Headers) != 0 || c.req.bodyStream != nil {
+		t.Fatalf("recycled conn still references its last request: path=%q host=%q headers=%d bodyStream=%v",
+			c.req.Path, c.req.Host, len(c.req.Headers), c.req.bodyStream != nil)
+	}
+	if kept := c.req.Headers[:1][0]; kept != ([2]string{}) {
+		t.Fatalf("recycled conn keeps header strings in its backing array: %q", kept)
+	}
+}

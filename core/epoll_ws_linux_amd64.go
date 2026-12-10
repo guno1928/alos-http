@@ -239,7 +239,7 @@ func (w *epollWorker) wsResumeIfDrained(c *epollConn) {
 	if len(c.writeBuf)-c.writeSent > wsOutLowWater {
 		return
 	}
-	c.tunnelPaused = false
+	c.tunnelPaused, c.h1PipelinePaused = false, false
 	c.h1ResumeDue = true
 	w.markFlush(c)
 }

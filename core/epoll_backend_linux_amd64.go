@@ -72,6 +72,10 @@ type epollConn struct {
 	bodyOut       []byte
 	remoteAddr    string
 	ipKey         string
+	peerIP        uint32
+	peerLinked    bool
+	peerNext      *epollConn
+	peerPrev      *epollConn
 	req           Request
 	h1Cancel      cancelSlot
 	resp          Response
@@ -85,26 +89,27 @@ type epollConn struct {
 	inTLSFrameDrain bool
 	h2BodyIn        map[uint32]*h2BodyIn
 
-	h1DispatchGen   uint32
-	h1ContinueSent  bool
-	h1DispatchClose bool
-	h1DispatchFast  bool
-	h1InlineSeq     uint64
-	h1InlineRoute   uintptr
-	h1Handler       HandlerFunc
-	h1Route         *inlineRoute
-	h1AsyncFn       func()
-	h1DoneNext      *epollConn
-	h1Body          []byte
-	h1BodyOff       int
-	h1Stream        *epollH1StreamWriter
-	h1OutKeepAlive  bool
-	h1OutComplete   bool
-	h1ResumeDue     bool
-	h1FirstSegSent  bool
-	h1In            *h1BodyIn
-	lingering       bool
-	lingerLeft      int
+	h1DispatchGen    uint32
+	h1ContinueSent   bool
+	h1DispatchClose  bool
+	h1DispatchFast   bool
+	h1InlineSeq      uint64
+	h1InlineRoute    uintptr
+	h1Handler        HandlerFunc
+	h1Route          *inlineRoute
+	h1AsyncFn        func()
+	h1DoneNext       *epollConn
+	h1Body           []byte
+	h1BodyOff        int
+	h1Stream         *epollH1StreamWriter
+	h1OutKeepAlive   bool
+	h1OutComplete    bool
+	h1ResumeDue      bool
+	h1PipelinePaused bool
+	h1FirstSegSent   bool
+	h1In             *h1BodyIn
+	lingering        bool
+	lingerLeft       int
 
 	phase        uint8
 	selectedALPN string
@@ -275,6 +280,7 @@ func (p *epollConnPool) recycle(c *epollConn) {
 	c.reqBodyCopy = shrinkEpollBuf(c.reqBodyCopy)
 	c.releaseH1BodyBudget()
 	c.req.Body = nil
+	c.req.resetConnIdentity()
 	c.resp.resetFastH1()
 	if c.h2.decoder != nil {
 		HpackDecoderPool.Put(c.h2.decoder)
@@ -356,6 +362,7 @@ type epollWorker struct {
 	spawned           int
 	tlsMode           bool
 	conns             []*epollConn
+	peers             map[uint32]*epollConn
 	pool              epollConnPool
 	events            []unix.EpollEvent
 	taskCh            chan func(*epollWorker)
@@ -1345,8 +1352,10 @@ func (w *epollWorker) acceptLoop() {
 			w.conns = append(w.conns, make([]*epollConn, len(w.conns))...)
 		}
 		w.conns[nfd] = c
+		w.linkPeer(c, sockaddrIPv4(&w.acceptAddr))
 		ev := unix.EpollEvent{Events: uint32(unix.EPOLLIN|unix.EPOLLRDHUP) | uint32(unix.EPOLLET&0xffffffff), Fd: int32(nfd)}
 		if err := unix.EpollCtl(w.epfd, unix.EPOLL_CTL_ADD, nfd, &ev); err != nil {
+			w.unlinkPeer(c)
 			w.conns[nfd] = nil
 			_ = unix.Close(nfd)
 			w.pool.put(c)
@@ -2049,6 +2058,7 @@ func (w *epollWorker) closeConn(c *epollConn) {
 	if c.fd < len(w.conns) {
 		w.conns[c.fd] = nil
 	}
+	w.unlinkPeer(c)
 	c.fd = -1
 	c.generation++
 	c.releaseH1BodyBudget()
@@ -2086,6 +2096,9 @@ func (w *epollWorker) closeConn(c *epollConn) {
 	c.outArmed = false
 	c.outRegistered = false
 	c.dispatching = false
+	if c.h1PipelinePaused {
+		c.tunnelPaused, c.h1PipelinePaused = false, false
+	}
 	c.readPending = false
 	c.peerHup = false
 	c.inputEOF = false

@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"runtime"
 	"strings"
@@ -676,6 +677,7 @@ type Server struct {
 	limitsGen         atomic.Uint64
 	trackedConnMu     sync.Mutex
 	trackedConns      map[*trackedHandoffConn]struct{}
+	trackedByPeer     map[netip.Addr][]*trackedHandoffConn
 	hookMu            sync.Mutex
 	onRequestHooks    atomic.Pointer[[]func(*Request, *Response) bool]
 	onResponseHooks   atomic.Pointer[[]func(*Request, *Response)]
@@ -690,6 +692,7 @@ type trackedHandoffConn struct {
 	server       *Server
 	ipKey        string
 	ipFromInFlig bool
+	peer         netip.Addr
 	closeOnce    sync.Once
 	onClose      func()
 }
@@ -1060,12 +1063,14 @@ func (s *Server) trackHandoffConn(conn net.Conn, ipKey string, fromInFlight bool
 		_ = conn.Close()
 		return nil
 	}
-	tc := &trackedHandoffConn{Conn: conn, server: s, ipKey: ipKey, ipFromInFlig: fromInFlight, onClose: onClose}
+	tc := &trackedHandoffConn{Conn: conn, server: s, ipKey: ipKey, ipFromInFlig: fromInFlight, onClose: onClose, peer: netAddrIP(conn.RemoteAddr())}
 	s.trackedConnMu.Lock()
 	if s.trackedConns == nil {
 		s.trackedConns = make(map[*trackedHandoffConn]struct{})
+		s.trackedByPeer = make(map[netip.Addr][]*trackedHandoffConn)
 	}
 	s.trackedConns[tc] = struct{}{}
+	s.trackedByPeer[tc.peer] = append(s.trackedByPeer[tc.peer], tc)
 	s.trackedConnMu.Unlock()
 	Stats.ActiveConns.Add(1)
 	return tc
@@ -1077,6 +1082,7 @@ func (s *Server) untrackHandoffConn(conn *trackedHandoffConn) {
 	}
 	s.trackedConnMu.Lock()
 	delete(s.trackedConns, conn)
+	s.dropTrackedPeerLocked(conn)
 	s.trackedConnMu.Unlock()
 	Stats.ActiveConns.Add(-1)
 	if conn.ipKey != "" {

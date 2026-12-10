@@ -344,6 +344,7 @@ func (r *Request) resetConnIdentity() {
 	r.IsTLS = false
 	r.IsH2 = false
 	r.StreamID = 0
+	r.bodyStream = nil
 }
 
 func (r *Request) ensureConn() net.Conn {

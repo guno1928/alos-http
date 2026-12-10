@@ -133,6 +133,7 @@ func (w *epollWorker) detachConnFd(c *epollConn) (net.Conn, bool) {
 	if fd < len(w.conns) {
 		w.conns[fd] = nil
 	}
+	w.unlinkPeer(c)
 	nc, err := epollDetachToConn(fd)
 	c.fd = -1
 	if err != nil {

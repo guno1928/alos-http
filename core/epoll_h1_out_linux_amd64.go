@@ -16,6 +16,7 @@ const (
 	h1FirstWriteOverMSS        = 1
 	h1OutSocketHighMark        = 1 << 20
 	h1StreamPendingCap         = 256 << 10
+	h1PipelineHighWater        = wsOutHighWater
 	h1StreamPendingKeep        = 2 * h1StreamPendingCap
 	h1NoContentLength          = -1
 )
