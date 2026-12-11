@@ -37,10 +37,11 @@ type beLoop struct {
 	liveConns int
 	lastSweep int64
 
-	sweepEveryNano int64
-	liveMaxIdle    *atomic.Int64
-	panicReporter  *Server
-	dnsInflight    map[string]*backendConn
+	sweepEveryNano  int64
+	liveMaxIdle     *atomic.Int64
+	liveSourceAddrs *atomic.Pointer[sourceAddrSet]
+	panicReporter   *Server
+	dnsInflight     map[string]*backendConn
 
 	// seq identifies the batch of epoll events currently being processed.
 	// Dialling happens inside that batch, so a fresh socket can reuse a

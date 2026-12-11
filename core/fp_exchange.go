@@ -22,6 +22,7 @@ var (
 	errFPDNSFailed      = errors.New("outbound: dns lookup failed")
 	errFPTooManyConns   = errors.New("outbound: backend connection limit reached")
 	errFPDialBlocked    = errors.New("outbound: destination address not allowed")
+	errFPBadSourceAddr  = errors.New("outbound: invalid source address")
 )
 
 type fpRequest struct {
@@ -121,6 +122,7 @@ type fpConfig struct {
 	MaxResponseBody   int
 	MaxHeaderBytes    int
 	AllowAddr         func(netip.Addr) bool
+	SourceAddrs       []netip.Addr
 }
 
 const (

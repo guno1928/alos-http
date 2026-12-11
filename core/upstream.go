@@ -30,6 +30,7 @@ var (
 	ErrUpstreamTooManyConns   = errFPTooManyConns
 	ErrUpstreamBodySource     = errFPBodySource
 	ErrUpstreamDialBlocked    = errFPDialBlocked
+	ErrUpstreamBadSourceAddr  = errFPBadSourceAddr
 )
 
 // NewUpstreamClient starts the event loops and returns a client ready to use.

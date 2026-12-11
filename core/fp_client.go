@@ -3,6 +3,7 @@
 package core
 
 import (
+	"net/netip"
 	"runtime"
 	"sync/atomic"
 
@@ -11,23 +12,30 @@ import (
 )
 
 type fpClient struct {
-	cfg     fpConfig
-	loops   []*eventLoop
-	maxIdle atomic.Int64
+	cfg         fpConfig
+	loops       []*eventLoop
+	maxIdle     atomic.Int64
+	sourceAddrs atomic.Pointer[sourceAddrSet]
 
 	closed atomic.Bool
 }
 
 func fpNew(cfg fpConfig) (*fpClient, error) {
 	cfg.fill(runtime.GOMAXPROCS(0))
+	sources, err := newSourceAddrSet(cfg.SourceAddrs)
+	if err != nil {
+		return nil, err
+	}
 	c := &fpClient{cfg: cfg}
 	c.maxIdle.Store(int64(cfg.MaxIdlePerBackend))
+	c.sourceAddrs.Store(sources)
 	for i := 0; i < cfg.Loops; i++ {
 		l, err := newEventLoop(&c.cfg)
 		if err != nil {
 			return nil, err
 		}
 		l.liveMaxIdle = &c.maxIdle
+		l.liveSourceAddrs = &c.sourceAddrs
 		c.loops = append(c.loops, l)
 		go l.run()
 	}
@@ -153,6 +161,15 @@ func (c *fpClient) SetMaxIdlePerBackend(n int) {
 		n = defaultMaxIdle
 	}
 	c.maxIdle.Store(int64(n))
+}
+
+func (c *fpClient) SetSourceAddrs(addrs []netip.Addr) error {
+	sources, err := newSourceAddrSet(addrs)
+	if err != nil {
+		return err
+	}
+	c.sourceAddrs.Store(sources)
+	return nil
 }
 
 func (c *fpClient) Close() {

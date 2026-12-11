@@ -3,6 +3,7 @@
 package core
 
 import (
+	"fmt"
 	"net/netip"
 
 	"golang.org/x/sys/unix"
@@ -118,8 +119,12 @@ func (l *beLoop) dialBackend(c *backendConn, ip netip.Addr, port uint16) error {
 	if l.cfg.AllowAddr != nil && !l.cfg.AllowAddr(ip) {
 		return errFPDialBlocked
 	}
-	fd, err := dialNonBlocking(ip, port)
+	src := l.sourceAddrFor(ip)
+	fd, err := dialNonBlocking(ip, port, src)
 	if err != nil {
+		if src.IsValid() {
+			return fmt.Errorf("%w: source %s: %v", errFPDialFailed, src, err)
+		}
 		return errFPDialFailed
 	}
 	c.state = connConnecting
@@ -127,6 +132,13 @@ func (l *beLoop) dialBackend(c *backendConn, ip netip.Addr, port uint16) error {
 		return errFPDialFailed
 	}
 	return nil
+}
+
+func (l *beLoop) sourceAddrFor(dst netip.Addr) netip.Addr {
+	if l.liveSourceAddrs == nil {
+		return netip.Addr{}
+	}
+	return l.liveSourceAddrs.Load().pick(dst)
 }
 
 func (l *beLoop) adoptSocket(c *backendConn, fd int, events uint32) error {
