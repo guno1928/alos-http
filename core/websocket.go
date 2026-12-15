@@ -37,17 +37,46 @@ const (
 	WSOriginOff
 )
 
-func wsOriginHost(s string) string {
-	if i := strings.Index(s, "://"); i >= 0 {
-		s = s[i+3:]
+const (
+	wsDefaultPortPlain = "80"
+	wsDefaultPortTLS   = "443"
+)
+
+func wsSplitHostPort(authority string) (host, port string) {
+	if i := strings.IndexByte(authority, '/'); i >= 0 {
+		authority = authority[:i]
 	}
-	if i := strings.IndexByte(s, '/'); i >= 0 {
-		s = s[:i]
+	if i := strings.LastIndexByte(authority, ':'); i >= 0 && strings.IndexByte(authority, ']') < i {
+		authority, port = authority[:i], authority[i+1:]
 	}
-	if i := strings.LastIndexByte(s, ':'); i >= 0 && strings.IndexByte(s, ']') < i {
-		s = s[:i]
+	return strings.ToLower(authority), port
+}
+
+func wsSameOrigin(origin, requestHost string, requestTLS bool) bool {
+	originDefault := wsDefaultPortPlain
+	if i := strings.Index(origin, "://"); i >= 0 {
+		if scheme := origin[:i]; EqualFoldASCII(scheme, "https") || EqualFoldASCII(scheme, "wss") {
+			originDefault = wsDefaultPortTLS
+		}
+		origin = origin[i+3:]
 	}
-	return strings.ToLower(s)
+	originHost, originPort := wsSplitHostPort(origin)
+	host, hostPort := wsSplitHostPort(requestHost)
+	if originHost != host {
+		return false
+	}
+	switch {
+	case originPort == "" && hostPort == "":
+		return true
+	case originPort == "":
+		return hostPort == originDefault
+	case hostPort == "":
+		if requestTLS {
+			return originPort == wsDefaultPortTLS
+		}
+		return originPort == wsDefaultPortPlain
+	}
+	return originPort == hostPort
 }
 
 func checkWebSocketOrigin(req *Request) bool {
@@ -66,7 +95,7 @@ func checkWebSocketOrigin(req *Request) bool {
 	}
 	switch mode {
 	case WSOriginSameOrigin:
-		return wsOriginHost(origin) == wsOriginHost(req.Host)
+		return wsSameOrigin(origin, req.Host, req.IsTLS)
 	case WSOriginAllowlist:
 		for _, a := range allowed {
 			if EqualFoldASCII(origin, a) {
@@ -118,6 +147,7 @@ type WSConn struct {
 	writeTimeout     time.Duration
 	writeMu          sync.Mutex
 	lastPing         atomic.Int64
+	pingWindowStart  atomic.Int64
 	pingCount        atomic.Uint32
 	MaxMessageSize   int
 	subprotocol      string
@@ -608,7 +638,8 @@ func (ws *WSConn) handlePing(payload []byte) error {
 		ws.closeWithStatus(wsStatusProtocolError)
 		return ErrWebSocketProtocol
 	}
-	if last == 0 || now-last > wsPingWindow {
+	if last == 0 || now-ws.pingWindowStart.Load() > wsPingWindow {
+		ws.pingWindowStart.Store(now)
 		ws.pingCount.Store(1)
 	} else if ws.pingCount.Add(1) > wsPingWindowMax {
 		ws.closeWithStatus(wsStatusProtocolError)

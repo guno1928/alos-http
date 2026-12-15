@@ -43,6 +43,9 @@ func appendH1StreamHead(buf []byte, statusCode int, headers [][2]string, content
 		if EqualFoldASCII(headers[i][0], "server") {
 			hasServer = true
 		}
+		if breaksWireFraming(headers[i][0]) || breaksWireFraming(headers[i][1]) {
+			continue
+		}
 		if altSvc != nil && EqualFoldASCII(headers[i][0], altSvcHeaderName) {
 			altSvc = nil
 		}
@@ -196,6 +199,9 @@ func (w *H1StreamWriter) WriteHeader(statusCode int, headers [][2]string, conten
 // was set. It applies any configured download rate limit and returns
 // ErrBodyTooLarge if a maximum response size was set and is exceeded.
 func (w *H1StreamWriter) WriteChunk(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
 	if !w.headersSent {
 		return ErrStreamClosed
 	}
@@ -296,6 +302,9 @@ func (w *PlainH1StreamWriter) WriteHeader(statusCode int, headers [][2]string, c
 // was set. It applies any configured download rate limit and returns
 // ErrBodyTooLarge if a maximum response size was set and is exceeded.
 func (w *PlainH1StreamWriter) WriteChunk(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
 	if !w.headersSent {
 		return ErrStreamClosed
 	}

@@ -180,9 +180,14 @@ func sanitizeUploadFilename(name string) string {
 	return ""
 }
 
+const maxMultipartPartHeaders = 32
+
 func parseMultipartHeaderLines(block []byte) ([][2]string, bool) {
 	var header [][2]string
 	for len(block) > 0 {
+		if len(header) == maxMultipartPartHeaders {
+			return nil, false
+		}
 		line := block
 		if i := bytes.Index(block, []byte("\r\n")); i >= 0 {
 			line, block = block[:i], block[i+2:]

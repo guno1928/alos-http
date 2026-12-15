@@ -79,6 +79,9 @@ func (c *fpClient) start(req *fpRequest, sink *UpstreamStream, pipe *respPipe) (
 	if req.Method == "" {
 		req.Method = "GET"
 	}
+	if !req.wireSafe() {
+		return nil, nil, errFPBadRequest
+	}
 	host, port, err := splitAuthority(req.Authority, req.Scheme)
 	if err != nil {
 		return nil, nil, err

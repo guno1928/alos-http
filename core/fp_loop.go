@@ -73,6 +73,9 @@ func (l *eventLoop) stop() {
 // release closes the connections this loop owns along with its epoll and wake
 // descriptors, so a closed client does not leak a thread and two fds per loop.
 func (l *eventLoop) release() {
+	for n := l.q.pop(); n != nil; n = l.q.pop() {
+		l.finish(exchangeFromNode(n), errFPClientClosed)
+	}
 	l.closeAll()
 	_ = unix.Close(l.ep)
 	_ = unix.Close(l.wakeFd)

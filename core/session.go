@@ -149,6 +149,23 @@ func (s *Session) Regenerate() bool {
 type sessionEntry struct {
 	data      map[string]any
 	expiresAt int64
+	returned  atomic.Bool
+}
+
+func (e *sessionEntry) markReturned() {
+	if !e.returned.Load() {
+		e.returned.Store(true)
+	}
+}
+
+func compareSessionEviction(a, b sessionEvictionCandidate) int {
+	if aBack, bBack := a.entry.returned.Load(), b.entry.returned.Load(); aBack != bBack {
+		if bBack {
+			return -1
+		}
+		return 1
+	}
+	return cmp.Compare(a.entry.expiresAt, b.entry.expiresAt)
 }
 
 type sessionEvictionCandidate struct {
@@ -210,9 +227,7 @@ func (s *MemorySessionStore) makeRoom() {
 	live := s.evictionCandidates()
 	remaining := int64(len(live))
 	if excess := remaining - (s.maxEntries - s.evictionBatch); excess > 0 {
-		slices.SortFunc(live, func(a, b sessionEvictionCandidate) int {
-			return cmp.Compare(a.entry.expiresAt, b.entry.expiresAt)
-		})
+		slices.SortFunc(live, compareSessionEviction)
 		for _, victim := range live[:excess] {
 			if s.entries.CompareAndDelete(victim.id, victim.entry) {
 				remaining--
@@ -244,6 +259,7 @@ func (s *MemorySessionStore) Get(id string) (map[string]any, bool) {
 	if !ok {
 		return nil, false
 	}
+	v.markReturned()
 	cp := make(map[string]any, len(v.data))
 	for k, val := range v.data {
 		cp[k] = val
@@ -262,7 +278,9 @@ func (s *MemorySessionStore) saveWithTTL(id string, data map[string]any, ttl tim
 		cp[k] = v
 	}
 	entry := &sessionEntry{data: cp, expiresAt: sessionExpiresAt(ttl)}
-	if !s.entries.Has(id) {
+	if s.entries.Has(id) {
+		entry.returned.Store(true)
+	} else {
 		s.reserveEntry()
 	}
 	if ttl > 0 {

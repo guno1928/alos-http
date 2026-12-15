@@ -410,6 +410,7 @@ type backend struct {
 	TLSSkipVerify bool
 	Healthy       atomic.Bool
 	ActiveConns   atomic.Int64
+	h2Buffered    atomic.Int64
 	trust         *upstreamTrust
 	outlier       outlierState
 	fp            fpBackendTarget

@@ -111,6 +111,22 @@ func (h *h2Proto) attach(c *backendConn) error {
 	return nil
 }
 
+const h2StatusDigits = 3
+
+func parseH2Status(value string) (int, bool) {
+	if len(value) != h2StatusDigits {
+		return 0, false
+	}
+	status := 0
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			return 0, false
+		}
+		status = status*10 + int(value[i]-'0')
+	}
+	return status, true
+}
+
 func (h *h2Proto) flushPending(c *backendConn) {
 	hc := c.h2
 	for c.state != connClosed {
@@ -487,7 +503,12 @@ func (h *h2Proto) completeHeaders(c *backendConn, streamID uint32, endStream boo
 	}
 	for _, f := range fields {
 		if f[0] == ":status" {
-			st.status, _ = strconv.Atoi(f[1])
+			status, ok := parseH2Status(f[1])
+			if !ok {
+				h.resetStream(c, st, H2ErrProtocol, errFPBadResponse)
+				return nil
+			}
+			st.status = status
 		} else if len(f[0]) > 0 && f[0][0] != ':' {
 			st.headers = append(st.headers, f)
 		}

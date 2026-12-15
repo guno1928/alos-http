@@ -552,8 +552,10 @@ func parseH1RequestHead(data []byte, req *Request, maxHeaderBytes, maxHeaderCoun
 			}
 		case 6:
 			if (name[0] == 'O' || name[0] == 'o') && EqualFoldASCII(name, "Origin") {
-				req.cachedOrigin = valStr
-				req.headerCacheMask |= headerCacheOrigin
+				if req.headerCacheMask&headerCacheOrigin == 0 {
+					req.cachedOrigin = valStr
+					req.headerCacheMask |= headerCacheOrigin
+				}
 			} else if (name[0] == 'E' || name[0] == 'e') && EqualFoldASCII(name, "Expect") {
 				req.expect = classifyExpect(req.expect, val)
 			}
@@ -564,8 +566,10 @@ func parseH1RequestHead(data []byte, req *Request, maxHeaderBytes, maxHeaderCoun
 			}
 		case 9:
 			if (name[0] == 'X' || name[0] == 'x') && EqualFoldASCII(name, "X-Real-IP") {
-				req.cachedXRI = valStr
-				req.headerCacheMask |= headerCacheXRealIP
+				if req.headerCacheMask&headerCacheXRealIP == 0 {
+					req.cachedXRI = valStr
+					req.headerCacheMask |= headerCacheXRealIP
+				}
 			}
 		case 10:
 			if (name[0] == 'C' || name[0] == 'c') && EqualFoldASCII(name, "Connection") {
@@ -577,8 +581,10 @@ func parseH1RequestHead(data []byte, req *Request, maxHeaderBytes, maxHeaderCoun
 			}
 		case 13:
 			if (name[0] == 'A' || name[0] == 'a') && EqualFoldASCII(name, "Authorization") {
-				req.cachedAuth = valStr
-				req.headerCacheMask |= headerCacheAuthorization
+				if req.headerCacheMask&headerCacheAuthorization == 0 {
+					req.cachedAuth = valStr
+					req.headerCacheMask |= headerCacheAuthorization
+				}
 			}
 		case 14:
 			if (name[0] == 'C' || name[0] == 'c') && EqualFoldASCII(name, "Content-Length") {
@@ -600,11 +606,15 @@ func parseH1RequestHead(data []byte, req *Request, maxHeaderBytes, maxHeaderCoun
 			}
 		case 15:
 			if (name[0] == 'A' || name[0] == 'a') && EqualFoldASCII(name, "Accept-Encoding") {
-				req.cachedAE = valStr
-				req.headerCacheMask |= headerCacheAcceptEncoding
+				if req.headerCacheMask&headerCacheAcceptEncoding == 0 {
+					req.cachedAE = valStr
+					req.headerCacheMask |= headerCacheAcceptEncoding
+				}
 			} else if (name[0] == 'X' || name[0] == 'x') && EqualFoldASCII(name, "X-Forwarded-For") {
-				req.cachedXFF = valStr
-				req.headerCacheMask |= headerCacheXForwardedFor
+				if req.headerCacheMask&headerCacheXForwardedFor == 0 {
+					req.cachedXFF = valStr
+					req.headerCacheMask |= headerCacheXForwardedFor
+				}
 			}
 		case 17:
 			if (name[0] == 'T' || name[0] == 't') && EqualFoldASCII(name, "Transfer-Encoding") {
@@ -616,13 +626,17 @@ func parseH1RequestHead(data []byte, req *Request, maxHeaderBytes, maxHeaderCoun
 					badTransferEncoding = true
 				}
 			} else if (name[0] == 'S' || name[0] == 's') && EqualFoldASCII(name, "Sec-WebSocket-Key") {
-				req.cachedWSKey = valStr
-				req.headerCacheMask |= headerCacheWSKey
+				if req.headerCacheMask&headerCacheWSKey == 0 {
+					req.cachedWSKey = valStr
+					req.headerCacheMask |= headerCacheWSKey
+				}
 			}
 		case 21:
 			if (name[0] == 'S' || name[0] == 's') && EqualFoldASCII(name, "Sec-WebSocket-Version") {
-				req.cachedWSVer = valStr
-				req.headerCacheMask |= headerCacheWSVersion
+				if req.headerCacheMask&headerCacheWSVersion == 0 {
+					req.cachedWSVer = valStr
+					req.headerCacheMask |= headerCacheWSVersion
+				}
 			}
 		}
 

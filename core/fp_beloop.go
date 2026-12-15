@@ -290,8 +290,10 @@ func (l *beLoop) sweepConn(c *backendConn, now int64) {
 }
 
 func (l *beLoop) sweepH2(c *backendConn, now int64) {
+	slotFreed := false
 	for id, st := range c.h2.streams {
 		if !st.ended && now > st.ex.deadline {
+			slotFreed = true
 			st.ended = true
 			delete(c.h2.streams, id)
 			c.send(h2Frame(h2FrameRSTStream, 0, id, h2RSTCancelPayload))
@@ -299,7 +301,24 @@ func (l *beLoop) sweepH2(c *backendConn, now int64) {
 			l.finish(st.ex, errFPTimeout)
 		}
 	}
+	l.expireH2Pending(c.h2, now)
+	if slotFreed && c.h2.nextID <= fpH2MaxStreamID {
+		l.h2proto.flushPending(c)
+	}
 	l.h2proto.closeIfExhausted(c)
+}
+
+func (l *beLoop) expireH2Pending(hc *h2Conn, now int64) {
+	waiting := hc.pending[:0]
+	for _, ex := range hc.pending {
+		if now > ex.deadline {
+			l.finish(ex, errFPTimeout)
+			continue
+		}
+		waiting = append(waiting, ex)
+	}
+	clear(hc.pending[len(waiting):])
+	hc.pending = waiting
 }
 
 // fpNoDeadline marks a connection that must not be reaped on a timer, such as

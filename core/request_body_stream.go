@@ -158,7 +158,11 @@ func (b *BodyReader) push(data []byte) {
 	b.received += int64(len(data))
 	if b.closed {
 		b.unacked += len(data)
+		ack := b.claimAckLocked()
 		b.mu.Unlock()
+		if ack {
+			b.onAck()
+		}
 		return
 	}
 	if b.off > 0 && b.off >= len(b.buf)/2 {

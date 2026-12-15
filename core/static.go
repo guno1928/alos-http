@@ -277,6 +277,10 @@ func serveStaticFile(req *Request, resp *Response, path string) bool {
 	if err != nil || fi.IsDir() {
 		return false
 	}
+	if resp.defersSends() {
+		resp.deferSend(nil, func(real *Request, realResp *Response) { serveStaticFile(real, realResp, path) })
+		return true
+	}
 	_ = resp.serveContent(req, f, fi, detectMIME(path), nil)
 	return true
 }

@@ -13,12 +13,15 @@ import (
 var (
 	errFPTimeout        = errors.New("outbound: request timeout")
 	errFPConnClosed     = errors.New("outbound: backend connection closed")
+	errFPCloseNotify    = errors.New("outbound: backend sent tls close_notify")
+	errFPTruncated      = errors.New("outbound: response truncated before tls close_notify")
 	errFPDialFailed     = errors.New("outbound: dial failed")
 	errFPBadResponse    = errors.New("outbound: malformed response")
 	errFPBodyTooLarge   = errors.New("outbound: response body too large")
 	errFPHeaderTooLarge = errors.New("outbound: response headers too large")
 	errFPClientClosed   = errors.New("outbound: client closed")
 	errFPBadAuthority   = errors.New("outbound: bad authority")
+	errFPBadRequest     = errors.New("outbound: request line or header contains CR, LF or NUL")
 	errFPDNSFailed      = errors.New("outbound: dns lookup failed")
 	errFPTooManyConns   = errors.New("outbound: backend connection limit reached")
 	errFPDialBlocked    = errors.New("outbound: destination address not allowed")
@@ -41,6 +44,18 @@ type fpRequest struct {
 	H2          bool
 	DialTimeout time.Duration
 	ReadTimeout time.Duration
+}
+
+func (r *fpRequest) wireSafe() bool {
+	if breaksWireFraming(r.Method) || breaksWireFraming(r.Path) || breaksWireFraming(r.HostHeader) || breaksWireFraming(r.Upgrade) {
+		return false
+	}
+	for i := range r.Headers {
+		if breaksWireFraming(r.Headers[i][0]) || breaksWireFraming(r.Headers[i][1]) {
+			return false
+		}
+	}
+	return true
 }
 
 type fpResponse struct {

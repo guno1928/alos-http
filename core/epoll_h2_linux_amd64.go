@@ -80,6 +80,11 @@ func (c *epollConn) epollH2Frame(srv *Server, frameType, frameFlags byte, stream
 			c.writeBuf = appendH2GoAwayFrame(c.writeBuf, st.lastStreamID, H2ErrEnhanceYourCalm)
 			return true
 		}
+	default:
+		if frameType > H2FrameContinuation && st.countCtrl() {
+			c.writeBuf = appendH2GoAwayFrame(c.writeBuf, st.lastStreamID, H2ErrEnhanceYourCalm)
+			return true
+		}
 	case H2FrameData:
 		if h2DataCarriesNoBody(frameFlags, payload) && st.countCtrl() {
 			c.writeBuf = appendH2GoAwayFrame(c.writeBuf, st.lastStreamID, H2ErrEnhanceYourCalm)
@@ -304,6 +309,9 @@ func (c *epollConn) epollH2DecodedHeaders(srv *Server, streamID uint32, headerBl
 
 	headers, meta, isRoot, err := st.decoder.DecodeRequest(st.headersBuf[:0], headerBlock)
 	st.headersBuf = headers[:0]
+	if err != nil && cap(st.headersBuf) > h2HeadersBufKeep {
+		st.headersBuf = nil
+	}
 	if err == errH2MalformedRequest {
 		return c.resetMalformedH2Stream(streamID)
 	}
@@ -739,6 +747,7 @@ func (c *epollConn) epollH2DispatchStream(srv *Server, streamID uint32, stream *
 	}
 	stream.asyncBusy = true
 	st.linkBusy(stream)
+	stream.cancel.discardStale()
 	stream.cancel.attach(&stream.req)
 	c.inFlight++
 
@@ -909,6 +918,8 @@ func (w *epollWorker) finishH2ConnDone(c *epollConn) {
 func (c *epollConn) canBatchH2Seal() bool {
 	return c.tls && !c.inTLSFrameDrain && c.fd >= 0
 }
+
+const h2HeadersBufKeep = 256
 
 func (c *epollConn) beginH2SealBatch(w *epollWorker) {
 	c.h2.sealedOut = c.writeBuf

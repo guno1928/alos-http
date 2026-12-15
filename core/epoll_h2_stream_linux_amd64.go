@@ -26,14 +26,19 @@ func init() { epollH2StreamWriterPool.New = newEpollH2StreamWriter }
 func newEpollH2StreamWriter() any {
 	sw := &epollH2StreamWriter{}
 	sw.space = sync.NewCond(&sw.mu)
-	sw.pumpFn = func(w *epollWorker) { sw.c.h2PumpTask(w, sw) }
+	sw.pumpFn = func(w *epollWorker) {
+		if c := sw.c; c != nil {
+			c.h2PumpTask(w, sw)
+		}
+	}
 	return sw
 }
 
 type epollH2StreamWriter struct {
-	mu     sync.Mutex
-	space  *sync.Cond
-	pumpFn func(*epollWorker)
+	mu      sync.Mutex
+	space   *sync.Cond
+	pumpFn  func(*epollWorker)
+	escaped bool
 
 	c        *epollConn
 	w        *epollWorker
@@ -215,7 +220,32 @@ func (sw *epollH2StreamWriter) fail(err error) {
 	sw.mu.Unlock()
 }
 
+func (sw *epollH2StreamWriter) markEscaped() { sw.escaped = true }
+
+func (sw *epollH2StreamWriter) retire() {
+	sw.mu.Lock()
+	if sw.err == nil {
+		sw.err = ErrStreamClosed
+	}
+	sw.finished, sw.ended = true, true
+	pending, header := sw.pending, sw.header
+	sw.pending, sw.pendingOff, sw.header = nil, 0, nil
+	sw.space.Broadcast()
+	sw.mu.Unlock()
+	if cap(pending) <= h2StreamPendingKeep {
+		successor := newEpollH2StreamWriter().(*epollH2StreamWriter)
+		successor.pending, successor.header = pending[:0], header[:0]
+		epollH2StreamWriterPool.Put(successor)
+	}
+	sw.c, sw.stream = nil, nil
+	sw.file.clear()
+}
+
 func (sw *epollH2StreamWriter) release() {
+	if sw.escaped {
+		sw.retire()
+		return
+	}
 	sw.c, sw.w, sw.stream = nil, nil, nil
 	sw.gen, sw.streamID = 0, 0
 	sw.method, sw.serverName, sw.altSvc = "", "", nil
@@ -411,6 +441,7 @@ func (c *epollConn) h2FinishStreamed(w *epollWorker, stream *H2Stream, sw *epoll
 }
 
 func (c *epollConn) h2DropUnusedWriter(sw *epollH2StreamWriter) {
+	c.h2UncountEndedEarly(sw)
 	if sw.registered && c.h2Streaming[sw.streamID] == sw {
 		delete(c.h2Streaming, sw.streamID)
 	}

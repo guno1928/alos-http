@@ -80,12 +80,15 @@ func colonAfterWhitespace(rest []byte) int {
 	return -1
 }
 
+const fpMaxInterimResponses = 8
+
 type h1Parser struct {
 	phase        int8
 	status       int
 	keepAlive    bool
 	noBody       bool
 	stream       bool
+	interim      uint8
 	remaining    int64
 	trailerBytes int
 	// hdrBuf is a private copy of the response header block. Refs cannot point
@@ -105,6 +108,7 @@ type h1Parser struct {
 func (p *h1Parser) reset() {
 	p.phase = h1PhaseHeaders
 	p.status = 0
+	p.interim = 0
 	p.keepAlive = false
 	p.noBody = false
 	p.stream = false
@@ -258,6 +262,9 @@ func (p *h1Parser) advance(c *backendConn) (bool, error) {
 				return false, nil
 			}
 			if p.status >= 100 && p.status < 200 {
+				if p.interim++; p.interim > fpMaxInterimResponses {
+					return false, errFPBadResponse
+				}
 				p.hdr = p.hdr[:0]
 				continue
 			}
@@ -317,9 +324,10 @@ func (p *h1Parser) advance(c *backendConn) (bool, error) {
 				return false, errFPBadResponse
 			}
 			line := data[:idx]
-			if len(line) > 0 && line[len(line)-1] == '\r' {
-				line = line[:len(line)-1]
+			if len(line) == 0 || line[len(line)-1] != '\r' {
+				return false, errFPBadResponse
 			}
+			line = line[:len(line)-1]
 			if semi := bytes.IndexByte(line, ';'); semi >= 0 {
 				line = line[:semi]
 			}
@@ -474,7 +482,7 @@ func (p *h1Parser) parseHeaderBlock(block []byte, method string) (bool, int64, e
 		switch {
 		case asciiEqualFold(name, "content-length"):
 			v, err := strconv.ParseInt(string(value), 10, 64)
-			if err != nil || v < 0 || (contentLen >= 0 && contentLen != v) {
+			if err != nil || v < 0 || value[0] == '+' || (contentLen >= 0 && contentLen != v) {
 				return false, -1, errFPBadResponse
 			}
 			contentLen = v
@@ -494,6 +502,9 @@ func (p *h1Parser) parseHeaderBlock(block []byte, method string) (bool, int64, e
 		return false, -1, errFPBadResponse
 	}
 	if chunked {
+		if contentLen >= 0 {
+			p.keepAlive = false
+		}
 		contentLen = -1
 	}
 	return chunked, contentLen, nil

@@ -171,13 +171,14 @@ type rlRetirable interface {
 	retireIfIdle(now, idleGrace int64) bool
 }
 
-func retireIdleRateLimitEntries[E rlRetirable](entries *alosmap.TypedMap[string, E], now, idleGrace int64) {
+func retireIdleRateLimitEntries[E rlRetirable](entries *alosmap.TypedMap[string, E], now, idleGrace int64) (removed int64) {
 	entries.Range(func(key string, entry E) bool {
-		if entry.retireIfIdle(now, idleGrace) {
-			entries.CompareAndDelete(key, entry)
+		if entry.retireIfIdle(now, idleGrace) && entries.CompareAndDelete(key, entry) {
+			removed++
 		}
 		return true
 	})
+	return removed
 }
 
 // RateLimitEngine tracks per-client request counts against configured rules.
@@ -226,6 +227,9 @@ func NewRateLimitEngine() *RateLimitEngine {
 }
 
 func compileRule(rule RateLimitRule) compiledRule {
+	if rule.Window <= 0 {
+		rule.Window = time.Minute
+	}
 	cr := compiledRule{rule: rule, keyBase: rule.Path}
 	path := rule.Path
 
@@ -241,26 +245,73 @@ func compileRule(rule RateLimitRule) compiledRule {
 
 	if len(path) > 0 && path[len(path)-1] == '*' {
 		cr.kind = matchPrefix
-		cr.prefix = path[:len(path)-1]
+		cr.prefix = strings.ToLower(path[:len(path)-1])
 		return cr
 	}
 
 	cr.kind = matchExact
-	cr.exact = path
+	cr.exact = rateLimitRulePath(path)
 	return cr
 }
 
-func (cr *compiledRule) match(path string) bool {
+func rateLimitPathIsCanonical(path string) bool {
+	for i := 0; i < len(path); i++ {
+		switch c := path[i]; {
+		case c == '%' || c == '+' || c == ';' || c == '.' || 'A' <= c && c <= 'Z':
+			return false
+		case c == '/' && i > 0 && (i+1 == len(path) || path[i+1] == '/'):
+			return false
+		}
+	}
+	return len(path) > 0 && path[0] == '/' && (len(path) < 2 || path[1] != '/')
+}
+
+func stripPathParams(path string) string {
+	if strings.IndexByte(path, ';') < 0 {
+		return path
+	}
+	out := make([]byte, 0, len(path))
+	skipping := false
+	for i := 0; i < len(path); i++ {
+		switch c := path[i]; {
+		case c == '/':
+			skipping = false
+			out = append(out, c)
+		case c == ';':
+			skipping = true
+		case !skipping:
+			out = append(out, c)
+		}
+	}
+	return string(out)
+}
+
+func rateLimitRulePath(path string) string {
+	if rateLimitPathIsCanonical(path) {
+		return path
+	}
+	clean := sanitizeSplitPath(strings.ToLower(stripPathParams(urlDecode(path))))
+	if len(clean) > 1 && clean[len(clean)-1] == '/' {
+		clean = clean[:len(clean)-1]
+	}
+	return clean
+}
+
+func (cr *compiledRule) prefixIsDirectoryOf(path string) bool {
+	return len(cr.prefix) == len(path)+1 && cr.prefix[len(path)] == '/' && cr.prefix[:len(path)] == path
+}
+
+func (cr *compiledRule) match(path, rawPath string) bool {
 	switch cr.kind {
 	case matchExact:
 		return path == cr.exact
 	case matchPrefix:
-		return len(path) >= len(cr.prefix) && path[:len(cr.prefix)] == cr.prefix
+		return strings.HasPrefix(path, cr.prefix) || cr.prefixIsDirectoryOf(path)
 	case matchRegex:
 		if cr.re == nil {
 			return false
 		}
-		return cr.re.MatchString(path)
+		return cr.re.MatchString(rawPath) || path != rawPath && cr.re.MatchString(path)
 	}
 	return false
 }
@@ -318,12 +369,16 @@ func (rle *RateLimitEngine) RemoveRule(path string) {
 	rle.rules.Store(&updated)
 }
 
-func (rle *RateLimitEngine) matchRule(path string) *compiledRule {
+func (rle *RateLimitEngine) matchRule(rawPath string) *compiledRule {
 	rules := *rle.rules.Load()
+	if len(rules) == 0 {
+		return nil
+	}
+	path := rateLimitRulePath(rawPath)
 	var best *compiledRule
 	bestSpec := -1
 	for i := range rules {
-		if rules[i].match(path) {
+		if rules[i].match(path, rawPath) {
 			spec := rules[i].specificity()
 			if spec > bestSpec {
 				bestSpec = spec

@@ -195,6 +195,12 @@ func (c *staticFileCache) requestVariants(e *staticCacheEntry, slot *staticVaria
 }
 
 func (c *staticFileCache) drainCompressQueue() {
+	defer func() {
+		if r := recover(); r != nil {
+			c.compressing.Store(false)
+			(*Server)(nil).reportPanic(nil, r)
+		}
+	}()
 	for {
 		select {
 		case job := <-c.compressQueue:

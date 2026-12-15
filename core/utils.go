@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -387,40 +388,14 @@ func appendHex(dst []byte, n int64) []byte {
 }
 
 func isValidIP(s string) bool {
-	dotCount := 0
-	partLen := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '.' {
-			if partLen == 0 || partLen > 3 {
-				return false
-			}
-			dotCount++
-			partLen = 0
-		} else if c >= '0' && c <= '9' {
-			partLen++
-		} else if c == ':' {
-			return isValidIPv6(s)
-		} else {
-			return false
-		}
-	}
-	return dotCount == 3 && partLen > 0 && partLen <= 3
+	addr, err := netip.ParseAddr(s)
+	return err == nil && addr.Zone() == ""
 }
 
-func isValidIPv6(s string) bool {
-	colonCount := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == ':' {
-			colonCount++
-		} else if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '.' {
-			continue
-		} else {
-			return false
-		}
-	}
-	return colonCount >= 2
+const wireBreakingBytes = "\r\n\x00"
+
+func breaksWireFraming(s string) bool {
+	return strings.ContainsAny(s, wireBreakingBytes)
 }
 
 // StatusText returns the standard reason phrase for the given HTTP status code, or "Unknown" if code is not recognized.

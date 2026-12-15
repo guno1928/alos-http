@@ -3,6 +3,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -14,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -572,6 +574,7 @@ func (l *perIPLimiter) hold(ip string, limit int64) (*ipReqCounter, bool) {
 	if l == nil || ip == "" || limit <= 0 {
 		return nil, true
 	}
+	ip = rateLimitKeyForIP(ip)
 	for {
 		c, ok := l.m.Load(ip)
 		if !ok {
@@ -603,6 +606,7 @@ func (l *perIPLimiter) release(ip string) {
 	if l == nil || ip == "" {
 		return
 	}
+	ip = rateLimitKeyForIP(ip)
 	if c, ok := l.m.Load(ip); ok {
 		c.release()
 	}
@@ -814,13 +818,10 @@ func New(configs ...Config) *Server {
 	}
 	s.limits.Store(&limits)
 	if limits.MaxConnsPerIP > 0 {
-		if s.trustedProxies.active {
-			if s.perIPLimiter == nil {
-				s.perIPLimiter = newPerIPRequestLimiter()
-			}
-		} else {
-			s.perIPConnLimiter.Store(newPerIPConnLimiter())
+		if s.trustedProxies.active && s.perIPLimiter == nil {
+			s.perIPLimiter = newPerIPRequestLimiter()
 		}
+		s.perIPConnLimiter.Store(newPerIPConnLimiter())
 	}
 
 	s.debug.Store(cfg.Debug)
@@ -1590,8 +1591,50 @@ func (s *Server) computePlainRootFastResponse(fast bool) {
 	s.rootFastMu.Unlock()
 }
 
+const (
+	rootProbeHost       = "root-probe.invalid"
+	rootProbeRemoteAddr = "192.0.2.1:65535"
+)
+
+var rootProbeHeaders = [][2]string{
+	{"Host", rootProbeHost},
+	{"User-Agent", "root-probe"},
+	{"Accept", "text/root-probe"},
+	{"Accept-Language", "x-root-probe"},
+	{"Cookie", "root_probe=1"},
+	{"Authorization", "Bearer root-probe"},
+	{"Origin", "https://" + rootProbeHost},
+	{"Connection", "Upgrade"},
+	{"Upgrade", "websocket"},
+	{"Sec-WebSocket-Version", "13"},
+	{"Sec-WebSocket-Key", "cm9vdC1wcm9iZS1rZXktMDE="},
+}
+
+func (s *Server) rootHandlerIgnoresRequest(handler HandlerFunc, bare *Request, bareResp *Response) (stable bool) {
+	defer func() {
+		if recover() != nil {
+			stable = false
+		}
+	}()
+	req := Request{Method: bare.Method, Path: bare.Path, Proto: bare.Proto, server: bare.server,
+		Host: rootProbeHost, RemoteAddr: rootProbeRemoteAddr, Headers: slices.Clone(rootProbeHeaders)}
+	resp := Response{
+		StatusCode: 200,
+		Headers:    make([][2]string, 0, 8),
+		body:       make([]byte, 0, 4096),
+	}
+	if bareResp.lazyReq != nil {
+		resp.lazyReq = &req
+	}
+	handler(&req, &resp)
+	if req.hijacked || resp.IsStreamed() {
+		return false
+	}
+	return bytes.Equal(appendPlainResponseMode(bareResp, nil, true, true), appendPlainResponseMode(&resp, nil, true, true))
+}
+
 func (s *Server) buildPlainRootFastResponse(fast bool) *plainRootFastResponse {
-	if !fast || len(s.Router.globalMiddleware) != 0 {
+	if !fast || len(s.Router.globalMiddleware) != 0 || s.Router.rootGetWrapped {
 		return nil
 	}
 	handler := s.lookupStaticHandler(methodGET, "/")
@@ -1606,7 +1649,7 @@ func (s *Server) buildPlainRootFastResponse(fast bool) *plainRootFastResponse {
 	}
 	resp.lazyReq = &req
 	handler(&req, &resp)
-	if req.hijacked || resp.IsStreamed() {
+	if req.hijacked || resp.IsStreamed() || headersHaveFold(resp.Headers, "set-cookie") || !s.rootHandlerIgnoresRequest(handler, &req, &resp) {
 		return nil
 	}
 	if s.config.MaxWriteSize > 0 && int64(resp.transmittedBodyLen()) > s.config.MaxWriteSize {
@@ -1645,7 +1688,7 @@ func (s *Server) computeH2RootFastResponse(fast bool) {
 }
 
 func (s *Server) buildH2RootFastResponse(fast bool) *h2RootFastResponse {
-	if !fast || !s.http2Enabled() || len(s.Router.globalMiddleware) != 0 {
+	if !fast || !s.http2Enabled() || len(s.Router.globalMiddleware) != 0 || s.Router.rootGetWrapped {
 		return nil
 	}
 	handler := s.lookupStaticHandler(methodGET, "/")
@@ -1659,7 +1702,7 @@ func (s *Server) buildH2RootFastResponse(fast bool) *h2RootFastResponse {
 		body:       make([]byte, 0, 4096),
 	}
 	handler(&req, &resp)
-	if req.hijacked || resp.IsStreamed() {
+	if req.hijacked || resp.IsStreamed() || headersHaveFold(resp.Headers, "set-cookie") || !s.rootHandlerIgnoresRequest(handler, &req, &resp) {
 		return nil
 	}
 	if s.config.MaxWriteSize > 0 && int64(resp.transmittedBodyLen()) > s.config.MaxWriteSize {

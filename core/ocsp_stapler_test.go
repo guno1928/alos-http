@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,6 +49,9 @@ type ocspFixture struct {
 }
 
 func newOCSPFixture(t testing.TB, withURL bool) *ocspFixture {
+	production := ocspResponderAllowed
+	ocspResponderAllowed = func(netip.Addr) bool { return true }
+	t.Cleanup(func() { ocspResponderAllowed = production })
 	t.Helper()
 	f := &ocspFixture{ca: newTestCA(t, "ocsp test CA")}
 	f.server = httptest.NewServer(http.HandlerFunc(f.respond))

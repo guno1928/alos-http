@@ -269,6 +269,10 @@ func (p *epollConnPool) recycle(c *epollConn) {
 	c.readScratch = false
 	c.readMustGrow = false
 	c.readBuf = nil
+	if c.inTLSFrameDrain {
+		c.inTLSFrameDrain = false
+		c.writeBuf = nil
+	}
 	releaseIOBuf(c.writeBuf)
 	c.writeBuf = nil
 	releaseIOBuf(c.appBuf)
@@ -287,6 +291,8 @@ func (p *epollConnPool) recycle(c *epollConn) {
 		c.h2.decoder = nil
 	}
 	c.releaseClientHello()
+	c.h1Stream = nil
+	c.readDeferred, c.deferredHup = false, false
 	c.deadline = 0
 	p.free = append(p.free, c)
 	c.slab.free++
@@ -1312,7 +1318,7 @@ func (w *epollWorker) acceptLoop() {
 		c.connLimiter = w.server.newConnLimiter()
 		c.ipHeld = false
 		c.ipKey = ""
-		if limiter := w.server.perIPConnLimiter.Load(); limiter != nil && limits.MaxConnsPerIP > 0 && !w.server.trustedProxies.active {
+		if limiter := w.server.perIPConnLimiter.Load(); limiter != nil && limits.MaxConnsPerIP > 0 && !w.server.trustedProxies.allows(c.remoteAddr) {
 			key := extractIP(c.remoteAddr)
 			if !limiter.acquire(key, limits.MaxConnsPerIP) {
 				c.fd = -1

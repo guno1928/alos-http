@@ -72,10 +72,11 @@ func (sw *epollH2StreamWriter) waitFileLocked() error {
 	sw.armFileStallLocked()
 	mark := sw.file.off
 	for sw.err == nil && sw.file.left > 0 {
-		sw.space.Wait()
 		if sw.file.needIO {
 			sw.warmFileLocked()
+			continue
 		}
+		sw.space.Wait()
 		if !sw.file.stallFired {
 			continue
 		}

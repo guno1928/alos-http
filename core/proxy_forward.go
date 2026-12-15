@@ -106,6 +106,10 @@ func (pe *ProxyEngine) serveDomain(ds *domainState, host string, req *Request, r
 			ds.outlier.recordStatus(b, resp.StatusCode)
 			return
 		}
+		var clientErr *proxyClientError
+		if errors.As(err, &clientErr) {
+			return
+		}
 		ds.outlier.recordFailure(b)
 
 		if onError := pe.errorHook(); onError != nil {
@@ -161,12 +165,14 @@ func isProxyFilteredHeaderFold(name string) bool {
 		return headerNameIs(name, "x-real-ip") || headerNameIs(name, "forwarded")
 	case 10:
 		return headerNameIs(name, "keep-alive")
+	case 13:
+		return headerNameIs(name, "x-rewrite-url")
 	case 14:
-		return headerNameIs(name, "content-length")
+		return headerNameIs(name, "content-length") || headerNameIs(name, "x-original-url")
 	case 15:
 		return headerNameIs(name, "accept-encoding") || headerNameIs(name, "x-forwarded-for")
 	case 16:
-		return headerNameIs(name, "x-forwarded-host")
+		return headerNameIs(name, "x-forwarded-host") || headerNameIs(name, "x-forwarded-port")
 	case 17:
 		return headerNameIs(name, "transfer-encoding") || headerNameIs(name, "x-forwarded-proto")
 	case 18:
@@ -369,12 +375,14 @@ func relayDeclinedUpgrade(conn net.Conn, p *h1Parser, chunked bool, contentLen i
 }
 
 func pipeUpgradeTunnel(clientConn, backendConn net.Conn) {
+	defer recoverBackground()
 	done := make(chan struct{}, 2)
 	copyBuf := func(dst, src net.Conn) {
+		defer func() { done <- struct{}{} }()
+		defer recoverBackground()
 		buf := LargeBufPool.Get().(*[]byte)
 		io.CopyBuffer(dst, src, (*buf)[:cap(*buf)])
 		putBoxedBufCapped(&LargeBufPool, buf, largeBufPoolMaxCap)
-		done <- struct{}{}
 	}
 	go copyBuf(backendConn, clientConn)
 	go copyBuf(clientConn, backendConn)

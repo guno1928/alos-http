@@ -119,7 +119,7 @@ func (s *Server) SetLimits(l Limits) error {
 	if err := l.validate(); err != nil {
 		return err
 	}
-	if l.MaxConnsPerIP > 0 && !s.trustedProxies.active && s.perIPConnLimiter.Load() == nil {
+	if l.MaxConnsPerIP > 0 && s.perIPConnLimiter.Load() == nil {
 		if fresh := newPerIPConnLimiter(); !s.perIPConnLimiter.CompareAndSwap(nil, fresh) {
 			fresh.Stop()
 		}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -281,11 +282,31 @@ func (pc *ProxyCache) buildKey(method, host, path string) string {
 	return string(buf)
 }
 
+func proxyCacheHostCanonical(req *Request) bool {
+	host := req.Host
+	colon := strings.LastIndexByte(host, ':')
+	if colon < 0 || host[len(host)-1] == ']' {
+		return true
+	}
+	if host[0] != '[' && strings.IndexByte(host[:colon], ':') >= 0 {
+		return true
+	}
+	port := host[colon+1:]
+	if req.IsTLS && port == "443" || !req.IsTLS && port == "80" {
+		return true
+	}
+	if req.server == nil || port == "" {
+		return false
+	}
+	addr := req.server.config.Addr
+	return strings.HasSuffix(addr, port) && len(addr) > len(port) && addr[len(addr)-len(port)-1] == ':'
+}
+
 func proxyCacheRequestAllowed(req *Request) bool {
 	if req == nil {
 		return false
 	}
-	if req.Header("authorization") != "" || req.Header("cookie") != "" {
+	if req.hasHeader("authorization") || req.hasHeader("cookie") {
 		return false
 	}
 	if cacheControlDisablesLookup(req.Header("cache-control")) || containsTokenFold(req.Header("pragma"), "no-cache") {
@@ -642,6 +663,7 @@ func (pc *ProxyCache) putEntry(cfg *ProxyCacheConfig, method, host, path string,
 		return
 	}
 	go func() {
+		defer recoverBackground()
 		defer pc.transforms.Add(-1)
 		pc.transformAndStore(cfg, key, entry, backendEncoding, compress, minLen, opts.generation)
 	}()
@@ -784,6 +806,7 @@ func (pc *ProxyCache) compressGzip(data []byte) []byte {
 }
 
 func (pc *ProxyCache) evictLoop() {
+	defer recoverBackground()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -812,6 +835,7 @@ func (pc *ProxyCache) evictExpired() {
 }
 
 func (pc *ProxyCache) evictOldest() {
+	defer recoverBackground()
 	defer func() {
 		pc.evicting.Store(false)
 		if pc.overCapacity(pc.config.Load()) {

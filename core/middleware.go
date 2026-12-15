@@ -419,8 +419,13 @@ func SecurityHeaders(cfg SecurityHeadersConfig) MiddlewareFunc {
 
 	return func(next HandlerFunc) HandlerFunc {
 		return func(req *Request, resp *Response) {
-			next(req, resp)
 			resp.Headers = append(resp.Headers, staticHeaders...)
+			next(req, resp)
+			for i := range staticHeaders {
+				if !headersHaveFold(resp.Headers, staticHeaders[i][0]) {
+					resp.Headers = append(resp.Headers, staticHeaders[i])
+				}
+			}
 		}
 	}
 }
@@ -634,13 +639,16 @@ func Timeout(d time.Duration) MiddlewareFunc {
 			tmpResp := ResponsePool.Get().(*Response)
 			tmpResp.Reset()
 			tmpResp.lazyReq = &tmpReq
+			tmpResp.deferred = &deferredSend{}
 
 			var timedOut atomic.Bool
+			var panicked bool
 
 			go func() {
 				defer func() {
 					if r := recover(); r != nil {
 						tmpReq.server.reportPanic(&tmpReq, r)
+						panicked = true
 					}
 					done <- struct{}{}
 				}()
@@ -648,6 +656,12 @@ func Timeout(d time.Duration) MiddlewareFunc {
 			}()
 			select {
 			case <-done:
+				if panicked {
+					tmpResp.Reset()
+					releaseResponseToPool(tmpResp)
+					resp.Status(500).String("Internal Server Error")
+					return
+				}
 				if !timedOut.Load() {
 					resp.StatusCode = tmpResp.StatusCode
 					resp.ContentType = tmpResp.ContentType
@@ -655,6 +669,7 @@ func Timeout(d time.Duration) MiddlewareFunc {
 					for i := range tmpResp.Headers {
 						resp.SetHeader(tmpResp.Headers[i][0], tmpResp.Headers[i][1])
 					}
+					tmpResp.runDeferredSend(req, resp)
 					tmpResp.Reset()
 					releaseResponseToPool(tmpResp)
 				}

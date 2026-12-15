@@ -316,6 +316,11 @@ func (r *Response) serveContent(req *Request, f *os.File, fi os.FileInfo, conten
 	if sw == nil {
 		return r.sendFileBuffered(f, start, length, status, contentType, hdrs)
 	}
+	for i, own := 0, len(hdrs); i < len(r.Headers); i++ {
+		if !headersHaveFold(hdrs[:own], r.Headers[i][0]) {
+			hdrs = append(hdrs, r.Headers[i])
+		}
+	}
 	if err := sw.WriteHeader(status, hdrs, contentType); err != nil {
 		return err
 	}

@@ -24,10 +24,12 @@ type respPipe struct {
 	err     error
 	closed  bool
 	paused  bool
+	high    int
+	low     int
 }
 
 func newRespPipe() *respPipe {
-	p := &respPipe{}
+	p := &respPipe{high: respPipeHighMark, low: respPipeLowMark}
 	p.ready = sync.NewCond(&p.mu)
 	return p
 }
@@ -55,7 +57,7 @@ func (p *respPipe) push(data []byte) (full bool) {
 	}
 	p.buf = append(p.buf, data...)
 	p.ready.Broadcast()
-	if len(p.buf)-p.off >= respPipeHighMark {
+	if len(p.buf)-p.off >= p.high {
 		p.paused = true
 		return true
 	}
@@ -104,7 +106,7 @@ func (p *respPipe) read(dst []byte) (n int, resume bool, err error) {
 	if p.off == len(p.buf) {
 		p.buf, p.off = p.buf[:0], 0
 	}
-	if p.paused && len(p.buf)-p.off <= respPipeLowMark {
+	if p.paused && len(p.buf)-p.off <= p.low {
 		p.paused = false
 		resume = true
 	}
@@ -150,16 +152,20 @@ func (b *UpstreamBody) Close() error {
 }
 
 func (c *fpClient) Open(req *UpstreamRequest) (*UpstreamResponse, *UpstreamBody, error) {
-	pipe := newRespPipe()
+	_, resp, body, err := c.openPipe(req, newRespPipe())
+	return resp, body, err
+}
+
+func (c *fpClient) openPipe(req *fpRequest, pipe *respPipe) (*Exchange, *UpstreamResponse, *UpstreamBody, error) {
 	ex, l, err := c.start(req, nil, pipe)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	status, headers, err := pipe.waitHead()
 	if err != nil {
-		return nil, nil, err
+		return ex, nil, nil, err
 	}
-	return &UpstreamResponse{Status: status, Headers: headers}, &UpstreamBody{pipe: pipe, ex: ex, loop: l}, nil
+	return ex, &UpstreamResponse{Status: status, Headers: headers}, &UpstreamBody{pipe: pipe, ex: ex, loop: l}, nil
 }
 
 func (l *eventLoop) resumeExchangeRead(ex *Exchange) {

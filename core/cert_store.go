@@ -73,6 +73,7 @@ type CertEntry struct {
 	TLSCert  tls.Certificate
 	Source   CertSource
 
+	staplingRetired   chan struct{}
 	cachedCertMsg     []byte
 	cachedCert12Msg   []byte
 	cachedEEH1        []byte
@@ -111,6 +112,8 @@ func NewCertStore() *CertStore {
 	return cs
 }
 
+const certWildcardLabel = "*"
+
 func normalizeCertDomain(domain string) string {
 	domain = strings.TrimSpace(domain)
 	domain = strings.TrimSuffix(domain, ".")
@@ -128,6 +131,11 @@ func (cs *CertStore) Lookup(serverName string) *CertEntry {
 	if serverName != "" {
 		if v, ok := cs.certs.Load(serverName); ok {
 			return v
+		}
+		if dot := strings.IndexByte(serverName, '.'); dot > 0 {
+			if v, ok := cs.certs.Load(certWildcardLabel + serverName[dot:]); ok {
+				return v
+			}
 		}
 	}
 	return cs.defEntry.Load()
@@ -189,10 +197,23 @@ func (entry *CertEntry) CachedEECert(alpn string) []byte {
 // certificate if none is set yet.
 //
 // Example: certStore.AddCert(entry)
+func (entry *CertEntry) retireStapling() {
+	if entry.staplingRetired != nil {
+		close(entry.staplingRetired)
+		entry.staplingRetired = nil
+	}
+}
+
 func (cs *CertStore) AddCert(entry *CertEntry) {
 	entry.Domain = normalizeCertDomain(entry.Domain)
 	entry.initCachedHandshake()
 	cs.mu.Lock()
+	if prev, ok := cs.certs.Load(entry.Domain); ok && prev != entry {
+		prev.retireStapling()
+	}
+	if cs.onAdd != nil && entry.staplingRetired == nil {
+		entry.staplingRetired = make(chan struct{})
+	}
 	cs.certs.Store(entry.Domain, entry)
 	if def := cs.defEntry.Load(); def == nil || def.Domain == entry.Domain {
 		cs.defEntry.Store(entry)
@@ -211,6 +232,9 @@ func (cs *CertStore) AddCert(entry *CertEntry) {
 func (cs *CertStore) RemoveCert(domain string) {
 	domain = normalizeCertDomain(domain)
 	cs.mu.Lock()
+	if prev, ok := cs.certs.Load(domain); ok {
+		prev.retireStapling()
+	}
 	cs.certs.Delete(domain)
 	if def := cs.defEntry.Load(); def != nil && def.Domain == domain {
 		cs.defEntry.Store(nil)

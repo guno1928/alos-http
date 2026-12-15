@@ -254,6 +254,12 @@ func serveStaticFD(sc *staticScratch, req *Request, resp *Response, fd int, rel 
 	}
 	fi := &statFileInfo{name: rel, st: sc.st}
 	f := os.NewFile(uintptr(fd), rel)
+	if resp.defersSends() {
+		resp.deferSend(f, func(real *Request, realResp *Response) {
+			_ = realResp.serveContent(real, f, fi, detectMIME(rel), nil)
+		})
+		return true
+	}
 	_ = resp.serveContent(req, f, fi, detectMIME(rel), nil)
 	_ = f.Close()
 	return true

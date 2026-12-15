@@ -232,6 +232,10 @@ func (c *epollConn) serveH1(srv *Server, out []byte) ([]byte, int) {
 			if status != 0 {
 				received = bodyEnd - headerEnd
 			}
+			if headerEnd+received > maxRead {
+				c.chunkScanPos = 0
+				return c.h1Reject(out, 413, "Payload Too Large"), h1StepClose
+			}
 			if !c.reserveH1BodyBudget(srv, received) {
 				return c.h1Reject(out, 503, "Request Body Capacity Exhausted"), h1StepClose
 			}
@@ -464,14 +468,14 @@ func (c *epollConn) finishH1Dispatch(w *epollWorker, gen uint32, reqClose bool) 
 	}
 	if ev := c.wsPending; ev != nil {
 		if sw != nil {
-			sw.release()
+			c.h1DropStream(sw)
 		}
 		w.finishWSUpgrade(c, gen, ev)
 		return
 	}
 	if c.req.connTakenOver {
 		if sw != nil {
-			sw.release()
+			c.h1DropStream(sw)
 		}
 		c.finishH1TakenOver()
 		if c.inFlight == 0 {
@@ -487,7 +491,7 @@ func (c *epollConn) finishH1Dispatch(w *epollWorker, gen uint32, reqClose bool) 
 	if c.generation != gen || c.fd < 0 {
 		if sw != nil {
 			sw.fail(ErrStreamClosed)
-			sw.release()
+			c.h1DropStream(sw)
 		}
 		if c.fd < 0 && c.inFlight == 0 {
 			w.pool.put(c)
@@ -500,7 +504,7 @@ func (c *epollConn) finishH1Dispatch(w *epollWorker, gen uint32, reqClose bool) 
 			c.h1FinishStreamed(w, sw, !reqClose)
 			return
 		}
-		sw.release()
+		c.h1DropStream(sw)
 	}
 	if c.req.hijacked || c.resp.IsStreamed() {
 		c.resp.Reset()

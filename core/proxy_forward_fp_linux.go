@@ -4,12 +4,74 @@ package core
 
 import (
 	"errors"
+	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 )
 
-const fpProxyBufferLimit = 65536
+const (
+	fpProxyBufferLimit   = 65536
+	fpProxyPipeHighMark  = 256 << 10
+	fpProxyPipeLowMark   = 64 << 10
+	fpProxyBodyReadChunk = 16 << 10
+)
+
+type proxyClientError struct{ err error }
+
+func (e *proxyClientError) Error() string { return e.err.Error() }
+
+func (e *proxyClientError) Unwrap() error { return e.err }
+
+func relayUpstreamBody(sw StreamWriter, body *UpstreamBody, status int, headers [][2]string, contentType string) error {
+	if err := sw.WriteHeader(status, headers, contentType); err != nil {
+		return &proxyClientError{err}
+	}
+	bp := FileReadBufPool.Get().(*[]byte)
+	defer FileReadBufPool.Put(bp)
+	for {
+		n, err := body.Read(*bp)
+		if n > 0 {
+			if werr := sw.WriteChunk((*bp)[:n]); werr != nil {
+				return &proxyClientError{werr}
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fpAttemptError(err, true, true)
+		}
+	}
+	if err := sw.Flush(); err != nil {
+		return &proxyClientError{err}
+	}
+	if err := sw.Close(); err != nil {
+		return &proxyClientError{err}
+	}
+	return nil
+}
+
+func readUpstreamBody(body *UpstreamBody, limit int) ([]byte, error) {
+	var buffered []byte
+	for {
+		if len(buffered) == cap(buffered) {
+			buffered = slices.Grow(buffered, fpProxyBodyReadChunk)
+		}
+		n, err := body.Read(buffered[len(buffered):cap(buffered)])
+		buffered = buffered[:len(buffered)+n]
+		if len(buffered) > limit {
+			return nil, errFPBodyTooLarge
+		}
+		if err == io.EOF {
+			return buffered, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
 
 var (
 	fpProxyOnce   sync.Once
@@ -148,57 +210,14 @@ func (pe *ProxyEngine) forwardRequestFP(req *Request, resp *Response, b *backend
 
 	host := stripPort(req.Host)
 	cachePath := fpProxyPath(req)
-	cacheableMethod := req.Method == "GET" || req.Method == "HEAD"
+	cacheableMethod := (req.Method == "GET" || req.Method == "HEAD") && proxyCacheHostCanonical(req)
 	autoCacheAllowed := cacheableMethod && proxyCacheRequestAllowed(req)
 	cache := pe.activeCache()
 	cacheGen := cache.purgeGeneration()
 
-	var (
-		status      int
-		respHeaders [][2]string
-		contentType string
-		buffered    []byte
-		sw          StreamWriter
-		streaming   bool
-	)
-
-	sink := &UpstreamStream{
-		OnHeaders: func(code int, headers [][2]string) error {
-			status = code
-			respHeaders = relayableResponseHeaders(headers)
-			contentType = fpResponseContentType(headers)
-			length := fpResponseContentLength(headers)
-			if length >= 0 && length <= fpProxyBufferLimit {
-				return nil
-			}
-			w := req.StreamWriter
-			if w == nil {
-				w = resp.ensureSW()
-			}
-			if w == nil {
-				return nil
-			}
-			if length >= 0 {
-				respHeaders = append(respHeaders,
-					[2]string{"Content-Length", strconv.FormatInt(length, 10)})
-			}
-			sw = w
-			streaming = true
-			return sw.WriteHeader(status, respHeaders, contentType)
-		},
-		OnBody: func(chunk []byte) error {
-			if streaming {
-				return sw.WriteChunk(chunk)
-			}
-			if len(chunk) > client.cfg.MaxResponseBody-len(buffered) {
-				return errFPBodyTooLarge
-			}
-			buffered = append(buffered, chunk...)
-			return nil
-		},
-	}
-
-	ex, err := client.exchange(&UpstreamRequest{
+	pipe := newRespPipe()
+	pipe.high, pipe.low = fpProxyPipeHighMark, fpProxyPipeLowMark
+	ex, head, body, err := client.openPipe(&UpstreamRequest{
 		Scheme:      fpProxyScheme(b),
 		Authority:   fpProxyAuthority(b.Addr),
 		Method:      req.Method,
@@ -210,17 +229,34 @@ func (pe *ProxyEngine) forwardRequestFP(req *Request, resp *Response, b *backend
 		trust:       b.trust,
 		DialTimeout: cfg.ConnectTimeout,
 		ReadTimeout: cfg.ReadTimeout,
-	}, sink)
+	}, pipe)
 	if err != nil {
-		wrote := ex != nil && ex.wroteRequest
-		return fpAttemptError(err, wrote, status != 0)
+		return fpAttemptError(err, ex != nil && ex.wroteRequest, false)
+	}
+	defer body.Close()
+
+	status := head.Status
+	respHeaders := relayableResponseHeaders(head.Headers)
+	contentType := fpResponseContentType(head.Headers)
+	length := fpResponseContentLength(head.Headers)
+
+	var sw StreamWriter
+	if length < 0 || length > fpProxyBufferLimit {
+		if sw = req.StreamWriter; sw == nil {
+			sw = resp.ensureSW()
+		}
+	}
+	if sw != nil {
+		if length >= 0 {
+			respHeaders = append(respHeaders,
+				[2]string{"Content-Length", strconv.FormatInt(length, 10)})
+		}
+		return relayUpstreamBody(sw, body, status, respHeaders, contentType)
 	}
 
-	if streaming {
-		if err := sw.Flush(); err != nil {
-			return err
-		}
-		return sw.Close()
+	buffered, err := readUpstreamBody(body, client.cfg.MaxResponseBody)
+	if err != nil {
+		return fpAttemptError(err, true, true)
 	}
 
 	resp.Status(status)

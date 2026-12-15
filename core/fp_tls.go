@@ -203,7 +203,7 @@ func (t *tlsTransport) feed(c *backendConn, raw []byte) error {
 					return err
 				}
 			} else if realType == tlsRecAlert {
-				return errFPConnClosed
+				return c.alertReceived(inner)
 			}
 			continue
 		}
@@ -360,6 +360,8 @@ func (t *tlsTransport) deriveHandshakeKeys(shared []byte) {
 	t.serverHSKey = t.makeKey(sHS)
 }
 
+const fpMaxHandshakeMessage = 256 << 10
+
 func (t *tlsTransport) handleEncryptedHandshake(c *backendConn, data []byte) error {
 	t.inHS = append(t.inHS, data...)
 	for {
@@ -367,6 +369,9 @@ func (t *tlsTransport) handleEncryptedHandshake(c *backendConn, data []byte) err
 			return nil
 		}
 		mlen := int(t.inHS[1])<<16 | int(t.inHS[2])<<8 | int(t.inHS[3])
+		if mlen > fpMaxHandshakeMessage {
+			return errTLS
+		}
 		if len(t.inHS) < 4+mlen {
 			return nil
 		}

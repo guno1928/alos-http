@@ -96,7 +96,14 @@ func (t *tlsTransport) feed12Record(c *backendConn, ctype byte, body []byte) err
 		}
 		return c.proto.onData(c, plain)
 	case tlsRecAlert:
-		return errFPConnClosed
+		if t.state != tlsDone {
+			return errFPConnClosed
+		}
+		alert, err := t.open12(&t.server12, tlsRecAlert, body)
+		if err != nil {
+			return errFPConnClosed
+		}
+		return c.alertReceived(alert)
 	}
 	return nil
 }
@@ -108,6 +115,9 @@ func (t *tlsTransport) handle12Handshake(c *backendConn, data []byte) error {
 			return nil
 		}
 		mlen := int(t.inHS[1])<<16 | int(t.inHS[2])<<8 | int(t.inHS[3])
+		if mlen > fpMaxHandshakeMessage {
+			return errTLS
+		}
 		if len(t.inHS) < 4+mlen {
 			return nil
 		}

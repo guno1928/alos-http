@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/guno1928/turbo"
@@ -157,13 +160,39 @@ func (entry *CertEntry) certificate13(st *ocspStaple) []byte {
 }
 
 type ocspStapler struct {
-	client *http.Client
-	store  *CertStore
-	done   <-chan struct{}
+	client    *http.Client
+	store     *CertStore
+	done      <-chan struct{}
+	allowAddr func(netip.Addr) bool
+}
+
+var errOCSPResponderAddr = errors.New("ocsp: responder address not allowed")
+
+var ocspResponderAllowed = publicOCSPResponder
+
+func publicOCSPResponder(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsValid() && !addr.IsLoopback() && !addr.IsPrivate() && !addr.IsUnspecified() &&
+		!addr.IsLinkLocalUnicast() && !addr.IsLinkLocalMulticast() && !addr.IsMulticast()
 }
 
 func newOCSPStapler(store *CertStore, done <-chan struct{}) *ocspStapler {
-	return &ocspStapler{client: &http.Client{Timeout: ocspFetchTimeout}, store: store, done: done}
+	o := &ocspStapler{store: store, done: done, allowAddr: ocspResponderAllowed}
+	dialer := &net.Dialer{Timeout: ocspFetchTimeout, Control: o.checkResponderAddr}
+	o.client = &http.Client{
+		Timeout:       ocspFetchTimeout,
+		Transport:     &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: dialer.DialContext},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return o
+}
+
+func (o *ocspStapler) checkResponderAddr(_, address string, _ syscall.RawConn) error {
+	addrPort, err := netip.ParseAddrPort(address)
+	if err != nil || !o.allowAddr(addrPort.Addr()) {
+		return errOCSPResponderAddr
+	}
+	return nil
 }
 
 func (o *ocspStapler) track(entry *CertEntry) {
@@ -171,10 +200,17 @@ func (o *ocspStapler) track(entry *CertEntry) {
 	if err != nil || len(leaf.OCSPServer) == 0 {
 		return
 	}
-	go o.run(entry, leaf, issuer)
+	o.store.mu.Lock()
+	retired := entry.staplingRetired
+	o.store.mu.Unlock()
+	if retired == nil {
+		return
+	}
+	go o.run(entry, leaf, issuer, retired)
 }
 
-func (o *ocspStapler) run(entry *CertEntry, leaf, issuer *x509.Certificate) {
+func (o *ocspStapler) run(entry *CertEntry, leaf, issuer *x509.Certificate, retired <-chan struct{}) {
+	defer recoverBackground()
 	retry := ocspRetryMin
 	for o.current(entry) {
 		wait := retry
@@ -185,7 +221,7 @@ func (o *ocspStapler) run(entry *CertEntry, leaf, issuer *x509.Certificate) {
 		} else {
 			retry = min(2*retry, ocspRetryMax)
 		}
-		if !o.sleep(wait) {
+		if !o.sleep(wait, retired) {
 			return
 		}
 	}
@@ -196,15 +232,16 @@ func (o *ocspStapler) current(entry *CertEntry) bool {
 	return ok && e == entry
 }
 
-func (o *ocspStapler) sleep(d time.Duration) bool {
+func (o *ocspStapler) sleep(d time.Duration, retired <-chan struct{}) bool {
 	t := turbo.NewTimer(d)
 	select {
 	case <-t.C:
 		return true
+	case <-retired:
 	case <-o.done:
-		t.Stop()
-		return false
 	}
+	t.Stop()
+	return false
 }
 
 func ocspRefreshDelay(resp *ocsp.Response, now time.Time) time.Duration {

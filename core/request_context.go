@@ -108,6 +108,12 @@ func (s *cancelSlot) cause() error {
 	return nil
 }
 
+func (s *cancelSlot) discardStale() {
+	if s.p.Load() != nil {
+		s.p.Store(nil)
+	}
+}
+
 func (s *cancelSlot) attach(r *Request) {
 	r.cancelSrc = s
 }

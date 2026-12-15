@@ -40,26 +40,27 @@ type protoHandler interface {
 }
 
 type backendConn struct {
-	fd           int
-	be           *beLoop
-	key          poolKey
-	state        int8
-	reused       bool
-	gotBytes     bool
-	inIdle       bool
-	readPaused   bool
-	tunnelClient *epollConn
-	transport    transport
-	proto        protoHandler
-	cur          *Exchange
-	h2           *h2Conn
-	wbuf         byteBuffer
-	rbuf         byteBuffer
-	h1           h1Parser
-	dns          *fpDNSQuery
-	idleDeadline int64
-	openedSeq    uint32
-	reading      bool
+	fd            int
+	be            *beLoop
+	key           poolKey
+	state         int8
+	reused        bool
+	gotBytes      bool
+	inIdle        bool
+	readPaused    bool
+	closeNotified bool
+	tunnelClient  *epollConn
+	transport     transport
+	proto         protoHandler
+	cur           *Exchange
+	h2            *h2Conn
+	wbuf          byteBuffer
+	rbuf          byteBuffer
+	h1            h1Parser
+	dns           *fpDNSQuery
+	idleDeadline  int64
+	openedSeq     uint32
+	reading       bool
 
 	uploadsWaiting int
 
@@ -272,6 +273,10 @@ func (l *beLoop) readLoop(c *backendConn, peerHungUp bool) {
 				continue
 			}
 			if ferr := c.transport.feed(c, l.scratch[:n]); ferr != nil {
+				if ferr == errFPCloseNotify {
+					l.peerClosed(c)
+					return
+				}
 				l.closeConn(c, ferr)
 				return
 			}
@@ -295,6 +300,16 @@ func (l *beLoop) readLoop(c *backendConn, peerHungUp bool) {
 	}
 }
 
+const tlsAlertLen = 2
+
+func (c *backendConn) alertReceived(alert []byte) error {
+	if len(alert) == tlsAlertLen && tlsAlert(alert[1]) == alertCloseNotify {
+		c.closeNotified = true
+		return errFPCloseNotify
+	}
+	return errFPConnClosed
+}
+
 func (l *beLoop) peerClosed(c *backendConn) {
 	if c.tunnelClient != nil {
 		l.sink.closeTunnelPeer(c)
@@ -302,6 +317,10 @@ func (l *beLoop) peerClosed(c *backendConn) {
 		return
 	}
 	if c.state == connReady && !c.key.h2 && c.cur != nil {
+		if c.key.tls && !c.closeNotified && c.h1.phase == h1PhaseBodyEOF {
+			l.closeConn(c, errFPTruncated)
+			return
+		}
 		c.proto.onPeerClose(c)
 		if c.state == connClosed {
 			return
@@ -397,6 +416,9 @@ func (l *beLoop) closeConn(c *backendConn, err error) {
 	c.state = connClosed
 	l.liveConns--
 	l.releaseSocket(c)
+	if c.tunnelClient != nil {
+		l.sink.closeTunnelPeer(c)
+	}
 	if c.dns != nil {
 		l.dnsAbandon(c)
 	}

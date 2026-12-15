@@ -38,6 +38,9 @@ func (rt *Route) Limit(maxRequests int64, window time.Duration) *Route {
 	limiter := RateLimitMiddleware(cfg)
 
 	rt.node.handler = limiter(rt.node.handler)
+	if rt.router != nil {
+		rt.router.noteWrappedRoute(rt.method, rt.path)
+	}
 	return rt
 }
 
@@ -68,6 +71,9 @@ func (rt *Route) LimitByKey(maxRequests int64, window time.Duration, keyFunc fun
 	limiter := RateLimitMiddleware(cfg)
 
 	rt.node.handler = limiter(rt.node.handler)
+	if rt.router != nil {
+		rt.router.noteWrappedRoute(rt.method, rt.path)
+	}
 	return rt
 }
 

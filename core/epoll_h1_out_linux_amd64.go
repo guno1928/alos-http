@@ -28,14 +28,19 @@ func init() { epollH1StreamWriterPool.New = newEpollH1StreamWriter }
 func newEpollH1StreamWriter() any {
 	sw := &epollH1StreamWriter{contentLength: h1NoContentLength}
 	sw.space = sync.NewCond(&sw.mu)
-	sw.pumpFn = func(w *epollWorker) { sw.c.h1StreamPumpTask(w, sw) }
+	sw.pumpFn = func(w *epollWorker) {
+		if c := sw.c; c != nil {
+			c.h1StreamPumpTask(w, sw)
+		}
+	}
 	return sw
 }
 
 type epollH1StreamWriter struct {
-	mu     sync.Mutex
-	space  *sync.Cond
-	pumpFn func(*epollWorker)
+	mu      sync.Mutex
+	space   *sync.Cond
+	pumpFn  func(*epollWorker)
+	escaped bool
 
 	c          *epollConn
 	w          *epollWorker
@@ -190,7 +195,7 @@ func (sw *epollH1StreamWriter) WriteChunk(data []byte) error {
 func (sw *epollH1StreamWriter) Flush() error {
 	sw.mu.Lock()
 	err := sw.err
-	queue := sw.claimPumpLocked()
+	queue := sw.headerReady && sw.claimPumpLocked()
 	sw.mu.Unlock()
 	if queue {
 		sw.w.postTask(sw.pumpFn)
@@ -201,7 +206,7 @@ func (sw *epollH1StreamWriter) Flush() error {
 func (sw *epollH1StreamWriter) Close() error {
 	sw.mu.Lock()
 	err := sw.endLocked()
-	queue := sw.claimPumpLocked()
+	queue := sw.headerReady && sw.claimPumpLocked()
 	sw.mu.Unlock()
 	if queue {
 		sw.w.postTask(sw.pumpFn)
@@ -243,7 +248,42 @@ func (sw *epollH1StreamWriter) fail(err error) {
 	sw.mu.Unlock()
 }
 
+func (sw *epollH1StreamWriter) markEscaped() { sw.escaped = true }
+
+func (sw *epollH1StreamWriter) deliveredIntact() bool {
+	sw.mu.Lock()
+	intact := sw.err == nil && !sw.mustClose
+	sw.mu.Unlock()
+	return intact
+}
+
+func (sw *epollH1StreamWriter) retire() {
+	sw.mu.Lock()
+	if sw.err == nil {
+		sw.err = ErrStreamClosed
+	}
+	sw.finished, sw.ended = true, true
+	pending := sw.pending
+	sw.pending, sw.pendingOff = nil, 0
+	sw.space.Broadcast()
+	sw.mu.Unlock()
+	if cap(pending) <= h1StreamPendingKeep {
+		successor := newEpollH1StreamWriter().(*epollH1StreamWriter)
+		successor.pending = pending[:0]
+		epollH1StreamWriterPool.Put(successor)
+	}
+	sw.c = nil
+	if sw.fileRef != nil {
+		sw.fileRef.release()
+		sw.fileRef = nil
+	}
+}
+
 func (sw *epollH1StreamWriter) release() {
+	if sw.escaped {
+		sw.retire()
+		return
+	}
 	sw.c, sw.w, sw.gen = nil, nil, 0
 	sw.method, sw.serverName, sw.altSvc = "", "", nil
 	sw.reqClose = false
@@ -266,6 +306,13 @@ func (sw *epollH1StreamWriter) release() {
 		sw.fileRef = nil
 	}
 	epollH1StreamWriterPool.Put(sw)
+}
+
+func (c *epollConn) h1DropStream(sw *epollH1StreamWriter) {
+	if c.h1Stream == sw {
+		c.h1Stream = nil
+	}
+	sw.release()
 }
 
 func (c *epollConn) h1StreamPumpTask(w *epollWorker, sw *epollH1StreamWriter) {
@@ -398,6 +445,7 @@ func (c *epollConn) h1FinishOut(w *epollWorker) {
 	keepAlive := c.h1OutKeepAlive
 	if sw := c.h1Stream; sw != nil {
 		c.h1Stream = nil
+		keepAlive = keepAlive && sw.deliveredIntact()
 		sw.release()
 	}
 	c.dispatching = false

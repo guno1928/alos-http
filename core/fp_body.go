@@ -42,6 +42,7 @@ func newUpstreamBody(req *fpRequest) *upstreamBody {
 func (b *upstreamBody) chunked() bool { return b.length <= 0 }
 
 func (b *upstreamBody) pump(l *eventLoop, ex *Exchange) {
+	defer recoverBackground()
 	for {
 		select {
 		case <-b.want:

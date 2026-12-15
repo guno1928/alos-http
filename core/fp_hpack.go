@@ -86,11 +86,13 @@ type hpackDecoder struct {
 	dyn         []fpHpackDynEntry
 	size        int
 	maxSize     int
+	sizeLimit   int
 	maxListSize int
 }
 
 func (d *hpackDecoder) init(maxSize, maxListSize int) {
 	d.maxSize = maxSize
+	d.sizeLimit = maxSize
 	d.maxListSize = maxListSize
 	d.dyn = d.dyn[:0]
 	d.size = 0
@@ -176,7 +178,7 @@ func (d *hpackDecoder) decode(block []byte, out [][2]string) ([][2]string, bool,
 				return out, malformed, err
 			}
 			pos += n
-			if newMax > d.maxSize {
+			if newMax > d.sizeLimit {
 				return out, malformed, errFPBadResponse
 			}
 			d.setMaxSize(newMax)

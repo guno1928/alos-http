@@ -142,9 +142,17 @@ func init() {
 	}
 }
 
+const (
+	minStatusCode = 100
+	maxStatusCode = 999
+)
+
 func appendStatusLine(buf []byte, code int) []byte {
 	if code > 0 && code < len(statusLines) && statusLines[code] != nil {
 		return append(buf, statusLines[code]...)
+	}
+	if code < minStatusCode || code > maxStatusCode {
+		code = http.StatusInternalServerError
 	}
 	buf = append(buf, "HTTP/1.1 "...)
 	buf = appendUint(buf, int64(code))

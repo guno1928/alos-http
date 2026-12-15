@@ -126,6 +126,7 @@ func (w *SSEWriter) StartHeartbeat(interval time.Duration) (stop func()) {
 	done, exited := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(exited)
+		defer recoverBackground()
 		ticker := turbo.NewTicker(interval)
 		defer ticker.Stop()
 		for {

@@ -375,6 +375,11 @@ func (r *Request) findHeader(name string) (string, bool) {
 	return "", false
 }
 
+func (r *Request) hasHeader(name string) bool {
+	_, found := r.findHeader(name)
+	return found
+}
+
 func (r *Request) h1UpgradeFieldSeen() bool {
 	return r.headerCacheMask&headerCacheUpgrade != 0
 }

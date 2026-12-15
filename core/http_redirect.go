@@ -44,16 +44,34 @@ var httpRouteEngine = &ProxyEngine{}
 // beginProxy can serve it, which brings connection pooling, per-request
 // timeouts and non-blocking relaying to a path that had none.
 func newHTTPRouteDomain(addr, hostHeader string) *domainState {
+	return newHTTPRouteBackendDomain(BackendConfig{Addr: addr}, hostHeader)
+}
+
+func newHTTPRouteBackendDomain(bc BackendConfig, hostHeader string) *domainState {
 	cfg := DomainConfig{
-		Domain:       addr,
+		Domain:       bc.Addr,
 		HostHeader:   hostHeader,
 		PreserveHost: hostHeader == "",
-		Backends:     []BackendConfig{{Addr: addr}},
+		Backends:     []BackendConfig{bc},
 	}
 	cfg.normalize()
-	b := &backend{Addr: addr}
+	b := &backend{Addr: bc.Addr, TLS: bc.TLS}
+	if bc.TLS {
+		b.trust = newUpstreamTrust(bc)
+	}
 	b.Healthy.Store(true)
 	return newDomainState(cfg, []*backend{b})
+}
+
+const (
+	httpRouteSchemePlain = "http://"
+	httpRouteSchemeTLS   = "https://"
+	httpRouteDefaultPort = ":80"
+	httpRouteDefaultTLS  = ":443"
+)
+
+func httpRouteBackend(target string) BackendConfig {
+	return BackendConfig{Addr: normalizeRouteAddr(target), TLS: hasPrefix(target, httpRouteSchemeTLS)}
 }
 
 type httpRoutesSnapshot struct {
@@ -75,13 +93,15 @@ func newHTTPRouter() *HTTPRouter {
 }
 
 func normalizeRouteAddr(addr string) string {
-	if len(addr) > 7 && addr[:7] == "http://" {
+	defaultPort := httpRouteDefaultPort
+	if len(addr) > 7 && addr[:7] == httpRouteSchemePlain {
 		addr = addr[7:]
 		if idx := indexByte(addr, '/'); idx >= 0 {
 			addr = addr[:idx]
 		}
 	}
-	if len(addr) > 8 && addr[:8] == "https://" {
+	if len(addr) > 8 && addr[:8] == httpRouteSchemeTLS {
+		defaultPort = httpRouteDefaultTLS
 		addr = addr[8:]
 		if idx := indexByte(addr, '/'); idx >= 0 {
 			addr = addr[:idx]
@@ -95,7 +115,7 @@ func normalizeRouteAddr(addr string) string {
 		}
 	}
 	if !hasColon {
-		addr += ":80"
+		addr += defaultPort
 	}
 	return addr
 }
@@ -109,12 +129,12 @@ func (hr *HTTPRouter) SetRoutes(routes []HTTPRoute) {
 	defer hr.mu.Unlock()
 	entries := make([]httpRouteEntry, len(routes))
 	for i, r := range routes {
-		addr := normalizeRouteAddr(r.Backend)
+		bc := httpRouteBackend(r.Backend)
 		entries[i] = httpRouteEntry{
 			pathPrefix: r.PathPrefix,
-			addr:       addr,
+			addr:       bc.Addr,
 			hostHeader: r.HostHeader,
-			ds:         newHTTPRouteDomain(addr, r.HostHeader),
+			ds:         newHTTPRouteBackendDomain(bc, r.HostHeader),
 		}
 	}
 	hr.snapshot.Store(&httpRoutesSnapshot{routes: entries})
@@ -126,12 +146,12 @@ func (hr *HTTPRouter) SetRoutes(routes []HTTPRoute) {
 func (hr *HTTPRouter) AddRoute(route HTTPRoute) {
 	hr.mu.Lock()
 	old := hr.snapshot.Load()
-	addr := normalizeRouteAddr(route.Backend)
+	bc := httpRouteBackend(route.Backend)
 	entry := httpRouteEntry{
 		pathPrefix: route.PathPrefix,
-		addr:       addr,
+		addr:       bc.Addr,
 		hostHeader: route.HostHeader,
-		ds:         newHTTPRouteDomain(addr, route.HostHeader),
+		ds:         newHTTPRouteBackendDomain(bc, route.HostHeader),
 	}
 	newRoutes := make([]httpRouteEntry, len(old.routes)+1)
 	copy(newRoutes, old.routes)
@@ -234,6 +254,7 @@ func (b *httpRedirectBudget) release() {
 }
 
 func (s *Server) serveHTTPRedirectListener(listener net.Listener, budget *httpRedirectBudget) {
+	defer s.recoverBackground()
 	var retryDelay time.Duration
 	for {
 		conn, err := listener.Accept()
@@ -251,13 +272,14 @@ func (s *Server) serveHTTPRedirectListener(listener net.Listener, budget *httpRe
 }
 
 func (s *Server) serveHTTPRedirectConn(conn net.Conn, budget *httpRedirectBudget) {
+	defer s.recoverBackground()
 	limits := s.limits.Load()
 	if !budget.tryAcquire(limits.MaxConns) {
 		conn.Close()
 		return
 	}
 	defer budget.release()
-	if limiter := s.perIPConnLimiter.Load(); limiter != nil && limits.MaxConnsPerIP > 0 && !s.trustedProxies.active {
+	if limiter := s.perIPConnLimiter.Load(); limiter != nil && limits.MaxConnsPerIP > 0 && !s.trustedProxies.allows(conn.RemoteAddr().String()) {
 		key := extractIP(conn.RemoteAddr().String())
 		if !limiter.acquire(key, limits.MaxConnsPerIP) {
 			conn.Close()
@@ -317,14 +339,6 @@ func (s *Server) handleHTTPRedirect(conn net.Conn) {
 		}
 
 		ai := s.acme.Load()
-		if ai != nil && ai.acmeNode != "" {
-			if debugFlag.Load() {
-				Dbg("[HTTP] proxying ACME challenge to node %s", ai.acmeNode)
-			}
-			s.proxyHTTPRoute(conn, buf, newHTTPRouteDomain(normalizeRouteAddr(ai.acmeNode), ""))
-			return
-		}
-
 		if ai != nil {
 			resp, ok := ai.HandleHTTP01(path)
 			if ok {
@@ -332,6 +346,13 @@ func (s *Server) handleHTTPRedirect(conn net.Conn) {
 					Dbg("[HTTP] ACME challenge SERVED: %s (len=%d)", path, len(resp))
 				}
 				_ = writeFull(conn, buildACMEResponse(resp))
+				return
+			}
+			if ai.challengeNode() != "" {
+				if debugFlag.Load() {
+					Dbg("[HTTP] proxying ACME challenge to node %s", ai.acmeNode)
+				}
+				s.proxyHTTPRoute(conn, buf, newHTTPRouteDomain(normalizeRouteAddr(ai.acmeNode), ""))
 				return
 			}
 			if debugFlag.Load() {

@@ -124,6 +124,10 @@ func (r *Response) sendFileBuffered(f *os.File, start, length int64, status int,
 }
 
 func (r *Response) SendFile(path string, opts ...SendFileOption) error {
+	if r.defersSends() {
+		r.deferSend(nil, func(_ *Request, real *Response) { _ = real.SendFile(path, opts...) })
+		return nil
+	}
 	var cfg sendFileConfig
 	for _, o := range opts {
 		o(&cfg)

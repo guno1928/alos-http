@@ -121,6 +121,7 @@ type staticEntry struct {
 // register routes with the HTTP method helpers, then call Build before the
 // server starts handling requests.
 type Router struct {
+	rootGetWrapped          bool
 	trees                   [methodCount]*node
 	staticHashes            [methodCount][]uint32
 	staticPaths             [methodCount][]string
@@ -436,6 +437,10 @@ func (r *Router) build() {
 	}
 	for _, root := range r.trees {
 		if root != nil {
+			if len(root.path) > 1 {
+				b := root.path[1]
+				r.validFirst[b/64] |= 1 << (b % 64)
+			}
 			for _, b := range root.indices {
 				r.validFirst[b/64] |= 1 << (b % 64)
 			}
@@ -1039,10 +1044,19 @@ func (g *RouteGroup) Use(middleware ...MiddlewareFunc) {
 	g.middleware = append(g.middleware, middleware...)
 }
 
+func (r *Router) noteWrappedRoute(method, path string) {
+	if method == "GET" && (path == "/" || path == "") {
+		r.rootGetWrapped = true
+	}
+}
+
 func (g *RouteGroup) handle(method, path string, handler HandlerFunc) *Route {
 	h := handler
 	for i := len(g.middleware) - 1; i >= 0; i-- {
 		h = g.middleware[i](h)
+	}
+	if len(g.middleware) != 0 {
+		g.router.noteWrappedRoute(method, g.prefix+path)
 	}
 	return g.router.Handle(method, g.prefix+path, h)
 }

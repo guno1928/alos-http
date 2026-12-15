@@ -5,6 +5,7 @@ package core
 import (
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/guno1928/alosmap"
@@ -62,6 +63,8 @@ func rateLimitKeyForIP(ip string) string {
 	}
 	return prefix.String()
 }
+
+const rateLimitMWMaxEntries = 1 << 20
 
 type rateLimitMWEntry struct {
 	rlCounter
@@ -124,6 +127,17 @@ func RateLimitMiddleware(cfg RateLimitMiddlewareConfig) MiddlewareFunc {
 	windowNanos := cfg.Window.Nanoseconds()
 	blockNanos := rateLimitBlockFor.Nanoseconds()
 	entries := alosmap.NewTypedSized[string, *rateLimitMWEntry](1024, 0).Prealloc(256)
+	var tracked atomic.Int64
+	track := func(key string) (*rateLimitMWEntry, bool) {
+		entry, loaded := entries.LoadOrStore(key, &rateLimitMWEntry{})
+		if loaded || tracked.Add(1) <= rateLimitMWMaxEntries {
+			return entry, true
+		}
+		if entries.CompareAndDelete(key, entry) {
+			tracked.Add(-1)
+		}
+		return nil, false
+	}
 
 	stopCh := cfg.StopCh
 	go func() {
@@ -141,7 +155,7 @@ func RateLimitMiddleware(cfg RateLimitMiddlewareConfig) MiddlewareFunc {
 						Dbg("[ratelimit cleanup] recovered panic: %v", r)
 					}
 				}()
-				retireIdleRateLimitEntries(entries, CoarseNanotime(), 0)
+				tracked.Add(-retireIdleRateLimitEntries(entries, CoarseNanotime(), 0))
 			}()
 		}
 	}()
@@ -175,13 +189,21 @@ func RateLimitMiddleware(cfg RateLimitMiddlewareConfig) MiddlewareFunc {
 
 			entry, ok := entries.Load(key)
 			if !ok {
-				entry, _ = entries.LoadOrStore(key, &rateLimitMWEntry{})
+				if entry, ok = track(key); !ok {
+					reject(req, resp, max(int64(cfg.Window/time.Second), 1))
+					return
+				}
 			}
 
 			outcome, retryAfter := entry.admit(now, windowNanos, cfg.MaxRequests, blockNanos)
 			for outcome == rlRetired {
-				entries.CompareAndDelete(key, entry)
-				entry, _ = entries.LoadOrStore(key, &rateLimitMWEntry{})
+				if entries.CompareAndDelete(key, entry) {
+					tracked.Add(-1)
+				}
+				if entry, ok = track(key); !ok {
+					reject(req, resp, max(int64(cfg.Window/time.Second), 1))
+					return
+				}
 				outcome, retryAfter = entry.admit(now, windowNanos, cfg.MaxRequests, blockNanos)
 			}
 			if outcome == rlLimited {

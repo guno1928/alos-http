@@ -258,6 +258,9 @@ func (w *epollWorker) runTakeoverUnpins() {
 
 func (w *epollWorker) handoffIPSlot(c *epollConn, req *Request) (string, bool) {
 	if w.server.trustedProxies.active {
+		if c.ipHeld {
+			w.server.perIPConnLimiter.Load().release(c.ipKey)
+		}
 		if w.server.perIPLimiter == nil {
 			return "", false
 		}

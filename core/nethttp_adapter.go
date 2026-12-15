@@ -10,7 +10,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 )
 
 const netHTTPSniffLen = 512
@@ -57,6 +59,11 @@ func newNetHTTPRequest(req *Request) (*http.Request, error) {
 	hr, err := http.NewRequestWithContext(req.Context(), req.Method, target, body)
 	if err != nil {
 		return nil, err
+	}
+	if strings.HasPrefix(target, "/") {
+		if hr.URL, err = url.ParseRequestURI(target); err != nil {
+			return nil, err
+		}
 	}
 	hr.ContentLength = contentLength
 	hr.RequestURI = target

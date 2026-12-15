@@ -411,29 +411,30 @@ func (entry *CertEntry) tls12CertificateMsg() []byte {
 }
 
 type tls12State struct {
-	suite         *tls12Suite
-	curve         tls12Curve
-	ecdhePriv     *ecdh.PrivateKey
-	x25519        x25519Keypair
-	clientRandom  [32]byte
-	serverRandom  [32]byte
-	master        []byte
-	transcript    hash.Hash
-	reader        *tls12AEAD
-	writer        *tls12AEAD
-	gotCCS        bool
-	ems           bool
-	resumed       bool
-	serverCCSSent bool
-	issueTicket   bool
-	sni           string
-	clientAuth    clientAuthPolicy
-	expectCert    bool
-	expectCV      bool
-	cvTranscript  hash.Hash
-	pending       []byte
-	peerCerts     []*x509.Certificate
-	peerChain     [][]byte
+	suite          *tls12Suite
+	curve          tls12Curve
+	ecdhePriv      *ecdh.PrivateKey
+	x25519         x25519Keypair
+	clientRandom   [32]byte
+	serverRandom   [32]byte
+	master         []byte
+	transcript     hash.Hash
+	reader         *tls12AEAD
+	writer         *tls12AEAD
+	gotCCS         bool
+	ems            bool
+	resumed        bool
+	sessionStartMs int64
+	serverCCSSent  bool
+	issueTicket    bool
+	sni            string
+	clientAuth     clientAuthPolicy
+	expectCert     bool
+	expectCV       bool
+	cvTranscript   hash.Hash
+	pending        []byte
+	peerCerts      []*x509.Certificate
+	peerChain      [][]byte
 }
 
 func tls12KeyTypeOf(signer crypto.Signer) (tls12KeyType, bool) {

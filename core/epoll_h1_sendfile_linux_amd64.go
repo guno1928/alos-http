@@ -66,10 +66,11 @@ func (sw *epollH1StreamWriter) sendFileRange(file *os.File, start, length int64,
 	}
 	sw.mu.Lock()
 	for sw.err == nil && sw.fileLeft > 0 {
-		sw.space.Wait()
 		if sw.fileNeedIO {
 			sw.warmFileLocked()
+			continue
 		}
+		sw.space.Wait()
 	}
 	err := sw.err
 	sw.fileLeft = 0

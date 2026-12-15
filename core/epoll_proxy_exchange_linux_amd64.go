@@ -67,11 +67,12 @@ type proxyExchange struct {
 	starting      bool
 	reqRaw        []byte
 
-	h2Body     []byte
-	h2Reserved int64
-	h2Expected int64
-	refusal    proxyRefusal
-	h2Streamed bool
+	h2Body       []byte
+	h2Reserved   int64
+	h2ReservedOn *backend
+	h2Expected   int64
+	refusal      proxyRefusal
+	h2Streamed   bool
 
 	admission proxyAdmission
 
@@ -176,7 +177,7 @@ func proxyDeclaredLength(method string, headers respHeaders, body []byte) int64 
 func (w *epollWorker) beginProxy(pe *ProxyEngine, ds *domainState, c *epollConn, reqClose bool) int {
 	req := &c.req
 	host := stripPort(req.Host)
-	cacheableMethod := req.Method == "GET" || req.Method == "HEAD"
+	cacheableMethod := (req.Method == "GET" || req.Method == "HEAD") && proxyCacheHostCanonical(req)
 	reqCacheOK := false
 	cachePath := ""
 
@@ -806,6 +807,9 @@ func (w *epollWorker) proxyResume(c *epollConn) {
 		return
 	}
 	c.compactH1ReadBuffer()
+	if !c.outArmed && c.inFlight == 0 && !c.dispatching {
+		c.deadline = w.wsQuietDeadline(c)
+	}
 }
 
 // appendProxyResponseHead writes a status line and headers for a response the

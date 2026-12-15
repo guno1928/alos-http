@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -231,6 +232,7 @@ func (d *wsInflater) release() {
 }
 
 func wsInflate(compressed []byte, limit int64) ([]byte, uint16) {
+	limit = min(limit, math.MaxInt64-1)
 	d := wsInflaterPool.Get().(*wsInflater)
 	defer d.release()
 	src := &d.src

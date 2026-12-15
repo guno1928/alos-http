@@ -127,6 +127,18 @@ func logValueNeedsQuote(v string) bool {
 	return false
 }
 
+func recoverBackground() {
+	if r := recover(); r != nil {
+		(*Server)(nil).reportPanic(nil, r)
+	}
+}
+
+func (s *Server) recoverBackground() {
+	if r := recover(); r != nil {
+		s.reportPanic(nil, r)
+	}
+}
+
 func recoverPanicReporter() {
 	if r := recover(); r != nil {
 		logger().Error("panic while reporting a recovered panic", "panic", fmt.Sprint(r))

@@ -155,15 +155,16 @@ func (c *epollConn) appendTLS12ServerFinish(srv *Server, dst []byte) []byte {
 func (c *epollConn) epollTLS12Resume(srv *Server, payload []byte, totalLen int, selectedALPN string, r *tls12Resumption) int {
 	suite, t := r.suite, &r.ticket
 	st := &tls12State{
-		suite:       suite,
-		transcript:  suite.newHash(),
-		ems:         t.ems,
-		resumed:     true,
-		issueTicket: c.clientHello.sessionTicketOffered,
-		sni:         c.clientHello.ServerName,
-		master:      t.secret,
-		peerCerts:   r.peerCerts,
-		peerChain:   r.peerChain,
+		suite:          suite,
+		transcript:     suite.newHash(),
+		ems:            t.ems,
+		resumed:        true,
+		sessionStartMs: t.createdMs,
+		issueTicket:    c.clientHello.sessionTicketOffered,
+		sni:            c.clientHello.ServerName,
+		master:         t.secret,
+		peerCerts:      r.peerCerts,
+		peerChain:      r.peerChain,
 	}
 	st.clientRandom = c.clientHello.Random
 	if !st.newServerRandom() || !st.installKeys() {

@@ -57,10 +57,14 @@ func (s *Server) acceptTLS12Ticket(ch *ParsedClientHello, kt tls12KeyType, polic
 }
 
 func (s *Server) tls12NewSessionTicket(st *tls12State, alpn string) []byte {
+	createdMs := s.tickets.nowMs()
+	if st.resumed {
+		createdMs = st.sessionStartMs
+	}
 	ticket := s.tickets.seal(&sessionTicket{
 		tlsVersion: tlsVersion12,
 		suite:      st.suite.id,
-		createdMs:  s.tickets.nowMs(),
+		createdMs:  createdMs,
 		secret:     st.master,
 		ems:        st.ems,
 		sni:        st.sni,

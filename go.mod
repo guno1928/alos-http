@@ -4,7 +4,7 @@ go 1.26.9
 
 require (
 	filippo.io/edwards25519 v1.2.0
-	github.com/andybalholm/brotli v1.2.1
+	github.com/andybalholm/brotli v1.2.7
 	github.com/bytedance/sonic v1.15.2
 	github.com/ericlagergren/aegis v0.0.0-20250325060835-cd0defd64358
 	github.com/guno1928/alosmap v0.0.0-20260622010136-91db0f96eeae

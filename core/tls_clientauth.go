@@ -159,6 +159,9 @@ func (p clientAuthPolicy) checkChain(chain [][]byte) ([]*x509.Certificate, tlsAl
 	if !p.verifies() {
 		return certs, 0, true
 	}
+	if p.roots == nil {
+		return nil, alertUnknownCA, false
+	}
 	opts := x509.VerifyOptions{
 		Roots:         p.roots,
 		Intermediates: x509.NewCertPool(),

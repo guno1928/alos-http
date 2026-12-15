@@ -107,7 +107,6 @@ func appendCookieHeader(cookies []Cookie, header string, limit int) []Cookie {
 		}
 		name := trimASCIISpace(pair[:eq])
 		value := trimASCIISpace(pair[eq+1:])
-		value = urlDecode(value)
 		cookies = append(cookies, Cookie{Name: name, Value: value})
 	}
 	return cookies

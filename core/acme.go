@@ -328,6 +328,13 @@ func (ai *acmeIntegration) domainPointsHere(domain string) bool {
 	return false
 }
 
+func (ai *acmeIntegration) challengeNode() string {
+	if strings.Contains(ai.acmeNode, "://") {
+		return ""
+	}
+	return ai.acmeNode
+}
+
 func (ai *acmeIntegration) HandleHTTP01(path string) ([]byte, bool) {
 	const prefix = "/.well-known/acme-challenge/"
 	if len(path) <= len(prefix) || path[:len(prefix)] != prefix {

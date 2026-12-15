@@ -3,6 +3,7 @@
 package core
 
 import (
+	"os"
 	"strings"
 	"unsafe"
 )
@@ -50,6 +51,39 @@ type Response struct {
 	fileBody    bool
 	sw          StreamWriter
 	lazyReq     *Request
+	deferred    *deferredSend
+}
+
+type deferredSend struct {
+	send func(*Request, *Response)
+	file *os.File
+}
+
+func (r *Response) defersSends() bool { return r.deferred != nil }
+
+func (r *Response) deferSend(file *os.File, send func(*Request, *Response)) {
+	r.deferred.drop()
+	r.deferred.send, r.deferred.file = send, file
+}
+
+func (d *deferredSend) drop() {
+	if d.file != nil {
+		_ = d.file.Close()
+	}
+	d.send, d.file = nil, nil
+}
+
+func (r *Response) runDeferredSend(req *Request, real *Response) {
+	d := r.deferred
+	if d == nil || d.send == nil {
+		return
+	}
+	send, file := d.send, d.file
+	d.send, d.file = nil, nil
+	send(req, real)
+	if file != nil {
+		_ = file.Close()
+	}
 }
 
 const bufferShrinkThreshold = 64 << 10
@@ -76,6 +110,10 @@ func (r *Response) Reset() {
 	r.sw = nil
 	r.lazyReq = nil
 	r.fileBody = false
+	if r.deferred != nil {
+		r.deferred.drop()
+		r.deferred = nil
+	}
 }
 
 func (r *Response) releaseSentBody() {
@@ -92,6 +130,7 @@ func (r *Response) resetFastH1() {
 	r.bodyString = ""
 	r.bodyIsText = false
 	r.ContentType = ""
+	r.streamer = nil
 	r.streamed = false
 	r.fileBody = false
 }
@@ -113,8 +152,14 @@ func (r *Response) SetSW(sw StreamWriter) { r.sw = sw }
 //	    sw.Close()
 //	}
 func (r *Response) EnsureStreamWriter() StreamWriter {
-	return r.ensureSW()
+	sw := r.ensureSW()
+	if handle, ok := sw.(escapableStreamWriter); ok {
+		handle.markEscaped()
+	}
+	return sw
 }
+
+type escapableStreamWriter interface{ markEscaped() }
 
 func (r *Response) ensureSW() StreamWriter {
 	if r.sw != nil {

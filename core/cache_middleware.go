@@ -133,13 +133,13 @@ func Cache(cfg CacheConfig) MiddlewareFunc {
 // Example: rc := NewResponseCache(CacheConfig{TTL: 10 * time.Second, MaxEntries: 1000})
 func NewResponseCache(cfg CacheConfig) *ResponseCache {
 	if cfg.TTL <= 0 {
-		cfg.TTL = 60 * time.Second
+		cfg.TTL = 5 * time.Second
 	}
 	if len(cfg.Methods) == 0 {
 		cfg.Methods = []string{"GET"}
 	}
 	if cfg.MaxEntries <= 0 {
-		cfg.MaxEntries = 10000
+		cfg.MaxEntries = 90000
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 1 << 20
@@ -356,6 +356,7 @@ func (rc *ResponseCache) key(req *Request) string {
 }
 
 func (rc *ResponseCache) sweepLoop() {
+	defer recoverBackground()
 	ticker := turbo.NewTicker(rc.cfg.SweepInterval)
 	defer ticker.Stop()
 	for {

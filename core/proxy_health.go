@@ -40,6 +40,7 @@ func (hc *healthChecker) stop() {
 
 func (hc *healthChecker) loop() {
 	defer hc.wg.Done()
+	defer recoverBackground()
 
 	interval := hc.config.Interval
 	if interval < 1*time.Second {
