@@ -1282,6 +1282,10 @@ func (w *epollWorker) acceptLoop() {
 			return
 		}
 		w.acceptBackoff = 0
+		if filter := w.server.config.AcceptFilter; filter != nil && !filter(sockaddrAddr(&w.acceptAddr)) {
+			_ = unix.Close(nfd)
+			continue
+		}
 		limits := w.server.limits.Load()
 		if !w.admitAccepted(nfd, limits) {
 			continue

@@ -320,6 +320,7 @@ type Config struct {
 	DisableOCSPStapling    bool
 	Logger                 *slog.Logger
 	OnPanic                func(req *Request, recovered any, stack []byte)
+	AcceptFilter           func(ip netip.Addr) bool
 	SessionTicketLifetime  time.Duration
 	ACME                   *ACMEConfig
 	WorkerCount            int

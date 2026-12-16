@@ -53,6 +53,13 @@ func sockaddrIPv4(rsa *unix.RawSockaddrAny) uint32 {
 	return binary.BigEndian.Uint32(sa4.Addr[:])
 }
 
+func sockaddrAddr(rsa *unix.RawSockaddrAny) netip.Addr {
+	if rsa.Addr.Family != unix.AF_INET {
+		return netip.Addr{}
+	}
+	return netip.AddrFrom4((*unix.RawSockaddrInet4)(unsafe.Pointer(rsa)).Addr)
+}
+
 func (w *epollWorker) linkPeer(c *epollConn, ip uint32) {
 	if ip == 0 {
 		return
