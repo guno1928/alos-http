@@ -52,6 +52,7 @@ type Response struct {
 	sw          StreamWriter
 	lazyReq     *Request
 	deferred    *deferredSend
+	dropConn    bool
 }
 
 type deferredSend struct {
@@ -110,6 +111,7 @@ func (r *Response) Reset() {
 	r.sw = nil
 	r.lazyReq = nil
 	r.fileBody = false
+	r.dropConn = false
 	if r.deferred != nil {
 		r.deferred.drop()
 		r.deferred = nil
@@ -133,7 +135,12 @@ func (r *Response) resetFastH1() {
 	r.streamer = nil
 	r.streamed = false
 	r.fileBody = false
+	r.dropConn = false
 }
+
+func (r *Response) DropConnection() { r.dropConn = true }
+
+func (r *Response) ConnectionDropped() bool { return r.dropConn }
 
 // SetSW sets the StreamWriter returned by EnsureStreamWriter without marking
 // the response as streamed; use SetStreamer to also mark it streamed.

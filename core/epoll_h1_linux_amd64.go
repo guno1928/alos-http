@@ -499,6 +499,10 @@ func (c *epollConn) finishH1Dispatch(w *epollWorker, gen uint32, reqClose bool) 
 		return
 	}
 	c.dispatching = false
+	if c.resp.dropConn && sw == nil {
+		w.closeConn(c)
+		return
+	}
 	if sw != nil {
 		if sw.headerReady && !c.req.hijacked {
 			c.h1FinishStreamed(w, sw, !reqClose)

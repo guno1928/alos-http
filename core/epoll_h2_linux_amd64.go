@@ -975,6 +975,12 @@ func (c *epollConn) finishH2Dispatch(w *epollWorker, gen uint32, streamID uint32
 	}
 	stream.asyncBusy = false
 	c.h2UncountAbandoned(stream)
+	if stream.resp.dropConn && sw == nil {
+		stream.Reset()
+		StreamPool.Put(stream)
+		w.closeConn(c)
+		return
+	}
 	bodyOpen := c.h2AbortBodyIn(streamID)
 	if sw != nil {
 		stream.resp.sw = nil
