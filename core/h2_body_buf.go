@@ -59,7 +59,7 @@ func (s *H2Stream) reserveBody(n int64) {
 		s.Body = acquireH2BodyBuf(int(n))
 		return
 	}
-	s.Body = make([]byte, 0, n)
+	s.Body = largeBufs.get(int(n))
 }
 
 func (s *H2Stream) recycleBody() {
@@ -67,6 +67,10 @@ func (s *H2Stream) recycleBody() {
 		s.Body = s.Body[:0]
 		return
 	}
-	releaseH2BodyBuf(s.Body)
+	if cap(s.Body) > h2BodyBufMaxCap {
+		largeBufs.put(s.Body)
+	} else {
+		releaseH2BodyBuf(s.Body)
+	}
 	s.Body = nil
 }

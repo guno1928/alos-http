@@ -3,7 +3,6 @@
 package core
 
 import (
-	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/hmac"
@@ -300,16 +299,8 @@ func (t *tlsTransport) prf(secret []byte, label string, seed []byte, length int)
 }
 
 func makeAEAD12(key, iv []byte) aead12 {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		panic(err)
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		panic(err)
-	}
 	var k aead12
-	k.aead = gcm
+	k.aead = newGCMFromKey(key)
 	copy(k.iv[:], iv)
 	return k
 }

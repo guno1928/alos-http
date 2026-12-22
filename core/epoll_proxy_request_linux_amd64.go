@@ -16,6 +16,10 @@ const proxyAcceptEncodingIdentity = "Accept-Encoding: identity\r\n"
 // they reach a backend, so every header name and value is checked for CRLF and
 // the hop-by-hop and forwarding headers are rewritten rather than relayed.
 func appendProxyRequest(dst []byte, req *Request, hostHeader string) []byte {
+	return append(appendProxyRequestHead(dst, req, hostHeader), req.Body...)
+}
+
+func appendProxyRequestHead(dst []byte, req *Request, hostHeader string) []byte {
 	dst = append(dst, req.Method...)
 	dst = append(dst, ' ')
 	dst = append(dst, proxyRequestTarget(req)...)
@@ -79,8 +83,7 @@ func appendProxyRequest(dst []byte, req *Request, hostHeader string) []byte {
 		dst = strconv.AppendInt(dst, int64(len(req.Body)), 10)
 		dst = append(dst, "\r\n"...)
 	}
-	dst = append(dst, "\r\n"...)
-	return append(dst, req.Body...)
+	return append(dst, "\r\n"...)
 }
 
 // proxyRequestTarget prefers the untouched request target so escaped path

@@ -18,51 +18,58 @@ const (
 // H2Stream holds the per-stream state of an HTTP/2 request being processed
 // on the epoll backend.
 type H2Stream struct {
-	ID            uint32
-	State         atomic.Uint32
-	Window        atomic.Int64
-	RecvWindow    int64
-	Method        string
-	Path          string
-	RawPath       string
-	Query         string
-	Scheme        string
-	Auth          string
-	Headers       [][2]string
+	ID          uint32
+	State       atomic.Uint32
+	Window      atomic.Int64
+	RecvWindow  int64
+	declaredLen int64
+	conn        *epollConn
+	handler     HandlerFunc
+	route       *inlineRoute
+	handlerID   uintptr
+
+	dispatchGen     uint32
+	asyncBusy       bool
+	wsTunnel        bool
+	abandoned       bool
+	abandonCounted  bool
+	endStream       bool
+	respHeadersSent bool
+	inlineSeq       uint64
+	runFn           func()
+	doneNext        *H2Stream
+	busyPrev        *H2Stream
+	busyNext        *H2Stream
+	cancel          cancelSlot
+
+	Method  string
+	Path    string
+	RawPath string
+	Query   string
+
+	Scheme      string
+	Auth        string
+	Headers     [][2]string
+	parkedBytes int
+
 	Body          []byte
 	bodyOwner     *Server
 	bodyConn      *atomic.Int64
 	bodyAccounted int64
 	bodyAdmitted  int64
+	stallBytes    int
 
-	headerBuf []byte
-	endStream bool
-	Trailers  [][2]string
+	respOff    int
+	parkedOn   *atomic.Int64
+	stalledOff int
+	deadline   int64
+	proxied    *proxyExchange
+	headerBuf  []byte
 
-	declaredLen int64
+	Trailers [][2]string
 
-	req             Request
-	resp            Response
-	asyncBusy       bool
-	respOff         int
-	respHeadersSent bool
-	stallBytes      int
-	parkedBytes     int
-	dispatchGen     uint32
-	wsTunnel        bool
-	abandoned       bool
-	abandonCounted  bool
-
-	cancel   cancelSlot
-	busyPrev *H2Stream
-	busyNext *H2Stream
-
-	conn      *epollConn
-	runFn     func()
-	doneNext  *H2Stream
-	inlineSeq uint64
-	handler   HandlerFunc
-	route     *inlineRoute
+	resp Response
+	req  Request
 }
 
 // Reset clears an H2Stream so it can be reused from a pool.
@@ -98,6 +105,7 @@ func (s *H2Stream) Reset() {
 		s.Headers = s.Headers[:0]
 	}
 	s.recycleBody()
+	s.resp.releaseSentBody()
 	s.req.Body = nil
 	s.headerBuf = shrinkBuffer(s.headerBuf, 4096)
 	s.endStream = false
@@ -106,7 +114,10 @@ func (s *H2Stream) Reset() {
 	s.respOff = 0
 	s.respHeadersSent = false
 	s.stallBytes = 0
-	s.parkedBytes = 0
+	s.stalledOff = 0
+	s.handlerID = 0
+	s.unpark()
+	s.deadline = 0
 	s.dispatchGen = 0
 	s.wsTunnel = false
 	s.abandoned = false

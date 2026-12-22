@@ -14,7 +14,8 @@ const (
 	h1DirectBodyMin            = 16 << 10
 	h1FirstSegmentMaxMSS       = 9216
 	h1FirstWriteOverMSS        = 1
-	h1OutSocketHighMark        = 1 << 20
+	h1OutSocketHighMark        = 256 << 10
+	h1SendFileWithHeadMax      = 1 << 20
 	h1StreamPendingCap         = 256 << 10
 	h1PipelineHighWater        = wsOutHighWater
 	h1StreamPendingKeep        = 2 * h1StreamPendingCap

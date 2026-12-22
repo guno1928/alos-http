@@ -387,7 +387,7 @@ func FuzzJWT(f *testing.F) {
 				t.Fatalf("config %d accepted %q without claims", i, token)
 			}
 			parts, perr := splitJWT(token)
-			key, kerr := jwtKey(cfg, parts.header)
+			key, kerr := jwtKey(&cfg, parts.header)
 			if perr != nil || kerr != nil || !jwtAlgAllowed(cfg.Algorithms, parts.header.Alg, key) {
 				t.Fatalf("config %d accepted alg %q", i, parts.header.Alg)
 			}

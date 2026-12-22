@@ -17,6 +17,8 @@ import (
 	"math/big"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -72,6 +74,7 @@ const (
 	jwtAlgEdDSA = "EdDSA"
 
 	maxJWTLength       = 64 << 10
+	maxCachedJWTHeader = 1 << 10
 	jwtES256SigLen     = 64
 	defaultJWTClaimKey = "jwt_claims"
 )
@@ -110,6 +113,11 @@ func JWT(cfg JWTConfig) MiddlewareFunc {
 	}
 	contextKey := cfg.ContextKey
 
+	var macs *jwtMACPools
+	if cfg.KeyFunc == nil && cfg.Key == nil {
+		macs = newJWTMACPools(cfg.Secret)
+	}
+
 	return func(next HandlerFunc) HandlerFunc {
 		return func(req *Request, resp *Response) {
 			var token string
@@ -126,7 +134,7 @@ func JWT(cfg JWTConfig) MiddlewareFunc {
 				resp.Status(401).JSONString(`{"error":"missing or invalid token"}`)
 				return
 			}
-			claims, err := VerifyJWT(token, cfg)
+			claims, err := verifyJWT(token, &cfg, macs)
 			if err != nil {
 				resp.Status(401).JSONString(jwtErrorBody(err))
 				return
@@ -151,6 +159,10 @@ func jwtErrorBody(err error) string {
 }
 
 func VerifyJWT(token string, cfg JWTConfig) (map[string]any, error) {
+	return verifyJWT(token, &cfg, nil)
+}
+
+func verifyJWT(token string, cfg *JWTConfig, macs *jwtMACPools) (map[string]any, error) {
 	parts, err := splitJWT(token)
 	if err != nil {
 		return nil, err
@@ -162,11 +174,11 @@ func VerifyJWT(token string, cfg JWTConfig) (map[string]any, error) {
 	if !jwtAlgAllowed(cfg.Algorithms, parts.header.Alg, key) {
 		return nil, ErrJWTAlg
 	}
-	if !verifyJWTSignature(parts.header.Alg, key, parts.signingInput, parts.signature) {
+	if !verifyJWTSignature(parts.header.Alg, key, parts.signingInput, parts.signature, macs) {
 		return nil, ErrJWTSignature
 	}
 	var claims map[string]any
-	if err := sonic.Unmarshal(parts.payload, &claims); err != nil || claims == nil {
+	if err := sonic.UnmarshalString(UnsafeString(parts.payload), &claims); err != nil || claims == nil {
 		return nil, ErrJWTMalformed
 	}
 	if err := checkJWTClaims(claims, cfg, float64(turbo.UnixNano())/float64(time.Second)); err != nil {
@@ -185,24 +197,50 @@ func splitJWT(token string) (jwtParts, error) {
 	if headerPart == "" || payloadPart == "" {
 		return p, ErrJWTMalformed
 	}
-	headerJSON, err := jwtB64.DecodeString(headerPart)
+	header, err := parseJWTHeader(headerPart)
 	if err != nil {
+		return p, err
+	}
+	p.header = header
+	decoded := make([]byte, 0, jwtB64.DecodedLen(len(payloadPart))+jwtB64.DecodedLen(len(sigPart)))
+	if decoded, err = jwtB64.AppendDecode(decoded, readOnlyBytes(payloadPart)); err != nil {
 		return p, ErrJWTMalformed
 	}
-	if err := sonic.Unmarshal(headerJSON, &p.header); err != nil || p.header.Alg == "" || p.header.Crit != nil {
+	payloadLen := len(decoded)
+	if decoded, err = jwtB64.AppendDecode(decoded, readOnlyBytes(sigPart)); err != nil {
 		return p, ErrJWTMalformed
 	}
-	if p.payload, err = jwtB64.DecodeString(payloadPart); err != nil {
-		return p, ErrJWTMalformed
-	}
-	if p.signature, err = jwtB64.DecodeString(sigPart); err != nil {
-		return p, ErrJWTMalformed
-	}
+	p.payload, p.signature = decoded[:payloadLen], decoded[payloadLen:]
 	p.signingInput = token[:len(headerPart)+1+len(payloadPart)]
 	return p, nil
 }
 
-func jwtKey(cfg JWTConfig, h jwtHeader) (any, error) {
+type jwtParsedHeader struct {
+	encoded string
+	header  jwtHeader
+}
+
+var lastJWTHeader atomic.Pointer[jwtParsedHeader]
+
+func parseJWTHeader(encoded string) (jwtHeader, error) {
+	if last := lastJWTHeader.Load(); last != nil && last.encoded == encoded {
+		return last.header, nil
+	}
+	var header jwtHeader
+	headerJSON, err := jwtB64.DecodeString(encoded)
+	if err != nil {
+		return header, ErrJWTMalformed
+	}
+	if err := sonic.Unmarshal(headerJSON, &header); err != nil || header.Alg == "" || header.Crit != nil {
+		return jwtHeader{}, ErrJWTMalformed
+	}
+	if len(encoded) <= maxCachedJWTHeader {
+		lastJWTHeader.Store(&jwtParsedHeader{encoded: strings.Clone(encoded), header: header})
+	}
+	return header, nil
+}
+
+func jwtKey(cfg *JWTConfig, h jwtHeader) (any, error) {
 	if cfg.KeyFunc != nil {
 		key, err := cfg.KeyFunc(h.Kid, h.Alg)
 		if err != nil || key == nil {
@@ -219,20 +257,27 @@ func jwtKey(cfg JWTConfig, h jwtHeader) (any, error) {
 	return cfg.Secret, nil
 }
 
+var (
+	jwtHMACAlgs    = []string{jwtAlgHS256, jwtAlgHS384, jwtAlgHS512}
+	jwtRSAAlgs     = []string{jwtAlgRS256, jwtAlgPS256}
+	jwtECDSAAlgs   = []string{jwtAlgES256}
+	jwtEd25519Algs = []string{jwtAlgEdDSA}
+)
+
 func jwtAlgsForKey(key any) []string {
 	switch k := key.(type) {
 	case []byte:
 		if len(k) > 0 {
-			return []string{jwtAlgHS256, jwtAlgHS384, jwtAlgHS512}
+			return jwtHMACAlgs
 		}
 	case *rsa.PublicKey:
-		return []string{jwtAlgRS256, jwtAlgPS256}
+		return jwtRSAAlgs
 	case *ecdsa.PublicKey:
 		if k.Curve == elliptic.P256() {
-			return []string{jwtAlgES256}
+			return jwtECDSAAlgs
 		}
 	case ed25519.PublicKey:
-		return []string{jwtAlgEdDSA}
+		return jwtEd25519Algs
 	}
 	return nil
 }
@@ -244,14 +289,21 @@ func jwtAlgAllowed(configured []string, alg string, key any) bool {
 	return len(configured) == 0 || slices.Contains(configured, alg)
 }
 
-func verifyJWTSignature(alg string, key any, signingInput string, sig []byte) bool {
+func verifyJWTSignature(alg string, key any, signingInput string, sig []byte, macs *jwtMACPools) bool {
+	if macs != nil {
+		if pool := macs.forAlg(alg); pool != nil {
+			mac := pool.Get().(*jwtMAC)
+			defer pool.Put(mac)
+			return mac.verify(signingInput, sig)
+		}
+	}
 	switch alg {
 	case jwtAlgHS256:
-		return jwtHMACEqual(sha256.New, key.([]byte), signingInput, sig)
+		return newJWTMAC(sha256.New, key.([]byte)).verify(signingInput, sig)
 	case jwtAlgHS384:
-		return jwtHMACEqual(sha512.New384, key.([]byte), signingInput, sig)
+		return newJWTMAC(sha512.New384, key.([]byte)).verify(signingInput, sig)
 	case jwtAlgHS512:
-		return jwtHMACEqual(sha512.New, key.([]byte), signingInput, sig)
+		return newJWTMAC(sha512.New, key.([]byte)).verify(signingInput, sig)
 	case jwtAlgRS256:
 		digest := sha256.Sum256([]byte(signingInput))
 		return rsa.VerifyPKCS1v15(key.(*rsa.PublicKey), crypto.SHA256, digest[:], sig) == nil
@@ -272,13 +324,45 @@ func verifyJWTSignature(alg string, key any, signingInput string, sig []byte) bo
 	return false
 }
 
-func jwtHMACEqual(h func() hash.Hash, secret []byte, signingInput string, sig []byte) bool {
-	mac := hmac.New(h, secret)
-	mac.Write([]byte(signingInput))
-	return hmac.Equal(mac.Sum(nil), sig)
+type jwtMAC struct {
+	hash hash.Hash
+	sum  []byte
 }
 
-func checkJWTClaims(claims map[string]any, cfg JWTConfig, now float64) error {
+func newJWTMAC(h func() hash.Hash, secret []byte) *jwtMAC {
+	return &jwtMAC{hash: hmac.New(h, secret)}
+}
+
+func (m *jwtMAC) verify(signingInput string, sig []byte) bool {
+	m.hash.Reset()
+	m.hash.Write(readOnlyBytes(signingInput))
+	m.sum = m.hash.Sum(m.sum[:0])
+	return hmac.Equal(m.sum, sig)
+}
+
+type jwtMACPools struct{ hs256, hs384, hs512 sync.Pool }
+
+func newJWTMACPools(secret []byte) *jwtMACPools {
+	return &jwtMACPools{
+		hs256: sync.Pool{New: func() any { return newJWTMAC(sha256.New, secret) }},
+		hs384: sync.Pool{New: func() any { return newJWTMAC(sha512.New384, secret) }},
+		hs512: sync.Pool{New: func() any { return newJWTMAC(sha512.New, secret) }},
+	}
+}
+
+func (p *jwtMACPools) forAlg(alg string) *sync.Pool {
+	switch alg {
+	case jwtAlgHS256:
+		return &p.hs256
+	case jwtAlgHS384:
+		return &p.hs384
+	case jwtAlgHS512:
+		return &p.hs512
+	}
+	return nil
+}
+
+func checkJWTClaims(claims map[string]any, cfg *JWTConfig, now float64) error {
 	leeway := cfg.Leeway.Seconds()
 	exp, hasExp, ok := jwtNumericClaim(claims, "exp")
 	switch {

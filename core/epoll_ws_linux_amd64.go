@@ -17,6 +17,7 @@ const (
 	wsOutHighWater     = 256 << 10
 	wsOutLowWater      = 64 << 10
 	wsRetainedMsgLimit = 64 << 10
+	wsReservedMsgLimit = 512 << 10
 	wsTLSReadBufCap    = MaxRecordSize + tlsRecordHeaderLen + plainReadMinFree
 	wsDirectSendMin    = 4 << 10
 )
@@ -50,6 +51,7 @@ type wsLoopConn struct {
 	closeDeferred   bool
 	pendOp          byte
 	pendMsg         []byte
+	pendInflated    bool
 	asyncDeliveryFn func()
 
 	wakeNext *wsLoopConn
@@ -136,9 +138,8 @@ func (c *epollConn) wsGrowReadBuf(maxRead int) bool {
 	if cap(c.readBuf) >= size {
 		return false
 	}
-	grown := make([]byte, size)
-	copy(grown, c.readBuf[:c.readN])
-	c.readBuf = grown
+	grown := append(acquireBuf(size), c.readBuf[:c.readN]...)
+	c.readBuf = grown[:cap(grown)]
 	return true
 }
 
@@ -549,7 +550,7 @@ func (ev *wsLoopConn) startFrame(c *epollConn, data []byte) (done, ok bool) {
 			ev.finishMessage(payload)
 			return true, true
 		}
-		ev.msg = append(ev.msg, payload...)
+		ev.msg = growPooled(ev.msg, payload)
 		if fin {
 			ev.finishMessage(ev.msg)
 		}
@@ -561,6 +562,9 @@ func (ev *wsLoopConn) startFrame(c *epollConn, data []byte) (done, ok bool) {
 	ev.remaining = payloadLen
 	ev.maskOff = 0
 	ev.ctrlN = 0
+	if expected := len(ev.msg) + int(min(payloadLen, wsReservedMsgLimit)); !control && expected > max(cap(ev.msg), wsRetainedMsgLimit) {
+		ev.msg = append(acquireBuf(expected), ev.msg...)
+	}
 	ev.continueFrame(c, data)
 	return false, true
 }
@@ -583,7 +587,7 @@ func (ev *wsLoopConn) continueFrame(c *epollConn, data []byte) bool {
 	if ev.frameOp >= wsOpClose {
 		ev.ctrlN += copy(ev.ctrl[ev.ctrlN:], chunk)
 	} else {
-		ev.msg = append(ev.msg, chunk...)
+		ev.msg = growPooled(ev.msg, chunk)
 	}
 	c.h1Advance(take)
 	ev.remaining -= int64(take)
@@ -621,8 +625,13 @@ func (ev *wsLoopConn) finishMessage(assembled []byte) {
 	op, compressed := ev.msgOp, ev.msgCompressed
 	ev.inMessage = false
 	ev.msgCompressed = false
-	msg, err := ws.completeMessage(op, compressed, assembled)
+	var inflateInto []byte
+	if compressed {
+		inflateInto = acquirePooledBuf(&connBodyBufPool)
+	}
+	msg, err := ws.completeMessage(op, compressed, assembled, inflateInto)
 	if err == nil && ev.h.OnMessage != nil {
+		ev.pendInflated = compressed
 		ev.queueDelivery(op, msg)
 		return
 	}
@@ -631,6 +640,7 @@ func (ev *wsLoopConn) finishMessage(assembled []byte) {
 
 func (ev *wsLoopConn) recycleMsg() {
 	if cap(ev.msg) > wsRetainedMsgLimit {
+		largeBufs.put(ev.msg)
 		ev.msg = nil
 	} else {
 		ev.msg = ev.msg[:0]
@@ -681,6 +691,10 @@ func (ev *wsLoopConn) deliverAsync() {
 func (w *epollWorker) endWSDelivery(ev *wsLoopConn) {
 	c := ev.c
 	ev.delivering = false
+	if ev.pendInflated {
+		ev.pendInflated = false
+		releasePooledBuf(&connBodyBufPool, ev.pendMsg, wsRetainedMsgLimit)
+	}
 	ev.pendMsg = nil
 	ev.recycleMsg()
 	c.inFlight--

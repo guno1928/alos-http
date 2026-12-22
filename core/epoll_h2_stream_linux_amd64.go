@@ -12,7 +12,6 @@ import (
 const (
 	h2StreamPendingCap     = 256 << 10
 	h2StreamSocketHighMark = 256 << 10
-	h2StreamPendingKeep    = 2 * h2StreamPendingCap
 )
 
 var h2StreamStallTimeout = 30 * time.Second
@@ -55,20 +54,23 @@ type epollH2StreamWriter struct {
 	headerCalled bool
 	suppressBody bool
 
-	header      []byte
-	pending     []byte
-	pendingOff  int
-	headerReady bool
-	headersOut  bool
-	ended       bool
-	finished    bool
-	handlerDone bool
-	registered  bool
-	endedEarly  bool
-	pumpQueued  bool
-	sendRST     bool
-	err         error
-	file        h2FileSend
+	header        []byte
+	pending       []byte
+	pendingOff    int
+	headerReady   bool
+	headersOut    bool
+	ended         bool
+	finished      bool
+	handlerDone   bool
+	registered    bool
+	endedEarly    bool
+	pumpQueued    bool
+	roomy         bool
+	stallDeadline int64
+	sendRST       bool
+	err           error
+	file          h2FileSend
+	resumeSource  func(*epollWorker)
 }
 
 func (c *epollConn) newH2StreamWriter(req *Request) StreamWriter {
@@ -139,7 +141,8 @@ func (sw *epollH2StreamWriter) WriteChunk(data []byte) error {
 			}
 			return err
 		}
-		n := min(len(data), h2StreamPendingCap-sw.bufferedLocked())
+		n := min(len(data), sw.pendingCapLocked()-sw.bufferedLocked())
+		sw.makeRoomLocked(n)
 		sw.pending = append(sw.pending, data[:n]...)
 		data = data[n:]
 		queue := sw.claimPumpLocked()
@@ -176,6 +179,62 @@ func (sw *epollH2StreamWriter) Close() error {
 
 func (sw *epollH2StreamWriter) bufferedLocked() int { return len(sw.pending) - sw.pendingOff }
 
+func (sw *epollH2StreamWriter) pendingCapLocked() int {
+	if sw.roomy {
+		return h2StreamPendingCap
+	}
+	if sw.bufferedLocked() < h2StreamPendingSmall {
+		return h2StreamPendingSmall
+	}
+	if !sw.w.server.h2Memory.acquireRoom() {
+		return h2StreamPendingSmall
+	}
+	sw.roomy = true
+	return h2StreamPendingCap
+}
+
+func (sw *epollH2StreamWriter) makeRoomLocked(n int) {
+	if len(sw.pending)+n <= cap(sw.pending) {
+		return
+	}
+	need := sw.bufferedLocked() + n
+	limit := 2 * sw.pendingCapLocked()
+	if need <= cap(sw.pending)/2 || cap(sw.pending) >= limit {
+		sw.compactLocked()
+		return
+	}
+	if need < bodyPoolMinCap {
+		return
+	}
+	grown := append(largeBufs.get(limit), sw.pending[sw.pendingOff:]...)
+	largeBufs.put(sw.pending)
+	sw.pending, sw.pendingOff = grown, 0
+}
+
+func (sw *epollH2StreamWriter) windowShut() bool {
+	return min(sw.stream.Window.Load(), sw.c.h2.connWindow) <= 0
+}
+
+func (sw *epollH2StreamWriter) compactLocked() {
+	rest := copy(sw.pending, sw.pending[sw.pendingOff:])
+	sw.pending, sw.pendingOff = sw.pending[:rest], 0
+}
+
+func (sw *epollH2StreamWriter) recyclePending() {
+	if cap(sw.pending) >= bodyPoolMinCap {
+		largeBufs.put(sw.pending)
+		sw.pending = nil
+	}
+	sw.pending, sw.pendingOff = sw.pending[:0], 0
+}
+
+func (sw *epollH2StreamWriter) dropRoomLocked() {
+	if sw.roomy {
+		sw.roomy = false
+		sw.w.server.h2Memory.roomyStreams.Add(-1)
+	}
+}
+
 func (sw *epollH2StreamWriter) claimPumpLocked() bool {
 	if sw.pumpQueued || sw.finished {
 		return false
@@ -188,7 +247,7 @@ func (sw *epollH2StreamWriter) waitSpaceLocked() error {
 	if sw.ended {
 		return ErrStreamClosed
 	}
-	if sw.err != nil || sw.bufferedLocked() < h2StreamPendingCap {
+	if sw.err != nil || sw.bufferedLocked() < sw.pendingCapLocked() {
 		return sw.err
 	}
 	stalled := false
@@ -199,7 +258,7 @@ func (sw *epollH2StreamWriter) waitSpaceLocked() error {
 		sw.mu.Unlock()
 	})
 	defer timer.Stop()
-	for sw.err == nil && sw.bufferedLocked() >= h2StreamPendingCap {
+	for sw.err == nil && sw.bufferedLocked() >= sw.pendingCapLocked() {
 		if stalled {
 			sw.err = errH2StreamStalled
 			sw.sendRST = true
@@ -218,6 +277,7 @@ func (sw *epollH2StreamWriter) fail(err error) {
 	sw.finished = true
 	sw.space.Broadcast()
 	sw.mu.Unlock()
+	sw.wakeSource()
 }
 
 func (sw *epollH2StreamWriter) markEscaped() { sw.escaped = true }
@@ -228,15 +288,15 @@ func (sw *epollH2StreamWriter) retire() {
 		sw.err = ErrStreamClosed
 	}
 	sw.finished, sw.ended = true, true
+	sw.dropRoomLocked()
+	sw.recyclePending()
 	pending, header := sw.pending, sw.header
-	sw.pending, sw.pendingOff, sw.header = nil, 0, nil
+	sw.pending, sw.header = nil, nil
 	sw.space.Broadcast()
 	sw.mu.Unlock()
-	if cap(pending) <= h2StreamPendingKeep {
-		successor := newEpollH2StreamWriter().(*epollH2StreamWriter)
-		successor.pending, successor.header = pending[:0], header[:0]
-		epollH2StreamWriterPool.Put(successor)
-	}
+	successor := newEpollH2StreamWriter().(*epollH2StreamWriter)
+	successor.pending, successor.header = pending, header[:0]
+	epollH2StreamWriterPool.Put(successor)
 	sw.c, sw.stream = nil, nil
 	sw.file.clear()
 }
@@ -246,6 +306,7 @@ func (sw *epollH2StreamWriter) release() {
 		sw.retire()
 		return
 	}
+	sw.dropRoomLocked()
 	sw.c, sw.w, sw.stream = nil, nil, nil
 	sw.gen, sw.streamID = 0, 0
 	sw.method, sw.serverName, sw.altSvc = "", "", nil
@@ -253,17 +314,14 @@ func (sw *epollH2StreamWriter) release() {
 	sw.cors.reset()
 	sw.headerCalled, sw.suppressBody = false, false
 	sw.header = sw.header[:0]
-	if cap(sw.pending) > h2StreamPendingKeep {
-		sw.pending = nil
-	} else {
-		sw.pending = sw.pending[:0]
-	}
-	sw.pendingOff = 0
+	sw.recyclePending()
 	sw.headerReady, sw.headersOut, sw.ended, sw.finished = false, false, false, false
 	sw.handlerDone, sw.registered, sw.pumpQueued, sw.sendRST = false, false, false, false
 	sw.endedEarly = false
+	sw.stallDeadline = 0
 	sw.err = nil
 	sw.file.clear()
+	sw.resumeSource = nil
 	epollH2StreamWriterPool.Put(sw)
 }
 
@@ -298,6 +356,7 @@ func (c *epollConn) h2PumpSealed(w *epollWorker, sw *epollH2StreamWriter) {
 	} else {
 		c.writeBuf = c.h2PumpFrames(c.writeBuf, sw, backlog)
 	}
+	sw.wakeDrainedSource()
 	c.h2SettleStream(sw)
 }
 
@@ -311,6 +370,7 @@ func (c *epollConn) h2PumpFrames(dst []byte, sw *epollH2StreamWriter, backlog in
 	}
 	if sw.err != nil {
 		if sw.sendRST {
+			st.closed.noteReset(sw.streamID)
 			dst = appendH2RSTStreamFrame(dst, sw.streamID, H2ErrCancel)
 		}
 		sw.finished = true
@@ -363,12 +423,12 @@ func (c *epollConn) h2PumpFrames(dst []byte, sw *epollH2StreamWriter, backlog in
 	if sw.file.left > 0 && sw.bufferedLocked() == 0 {
 		dst = c.h2PumpFile(dst, sw, h2StreamSocketHighMark-backlog-(len(dst)-start), frameLimit)
 	}
+	sw.trackStallLocked(len(dst) > start)
 	switch {
 	case sw.bufferedLocked() == 0:
 		sw.pending, sw.pendingOff = sw.pending[:0], 0
 	case sw.pendingOff > len(sw.pending)/2:
-		rest := copy(sw.pending, sw.pending[sw.pendingOff:])
-		sw.pending, sw.pendingOff = sw.pending[:rest], 0
+		sw.compactLocked()
 	}
 	if !sw.finished && sw.ended && sw.bufferedLocked() == 0 {
 		dst = appendH2Frame(dst, H2FrameData, H2FlagEndStream, sw.streamID, nil)
@@ -376,6 +436,15 @@ func (c *epollConn) h2PumpFrames(dst []byte, sw *epollH2StreamWriter, backlog in
 	}
 	sw.space.Broadcast()
 	return dst
+}
+
+func (sw *epollH2StreamWriter) trackStallLocked(progressed bool) {
+	windowShut := sw.windowShut()
+	if !windowShut || sw.bufferedLocked() == 0 && sw.file.left == 0 {
+		sw.stallDeadline = 0
+	} else if progressed || sw.stallDeadline == 0 {
+		sw.stallDeadline = deadlineFrom(sw.w.writeTO)
+	}
 }
 
 func (c *epollConn) h2SettleStream(sw *epollH2StreamWriter) {

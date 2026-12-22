@@ -253,26 +253,27 @@ func (l *beLoop) afterPanic(c *backendConn, recovered any) {
 }
 
 func (l *beLoop) readLoop(c *backendConn, peerHungUp bool) {
+	scratch := l.readScratch()
 	for c.state != connClosed {
 		// A pause applied while relaying takes effect immediately, so a fast
 		// backend cannot outrun a slow client within a single wake-up.
 		if c.readPaused {
 			return
 		}
-		n, err := socketRecv(c.fd, l.scratch)
+		n, err := socketRecv(c.fd, scratch)
 		if n > 0 {
 			c.gotBytes = true
 			if ex := c.cur; ex != nil && ex.readTimeoutNano > 0 {
 				ex.deadline = l.nowNano() + ex.readTimeoutNano
 			}
 			if c.tunnelClient != nil {
-				l.sink.tunnelToClient(c, l.scratch[:n])
-				if n < len(l.scratch) && !peerHungUp {
+				l.sink.tunnelToClient(c, scratch[:n])
+				if n < len(scratch) && !peerHungUp {
 					return
 				}
 				continue
 			}
-			if ferr := c.transport.feed(c, l.scratch[:n]); ferr != nil {
+			if ferr := c.transport.feed(c, scratch[:n]); ferr != nil {
 				if ferr == errFPCloseNotify {
 					l.peerClosed(c)
 					return
@@ -280,7 +281,7 @@ func (l *beLoop) readLoop(c *backendConn, peerHungUp bool) {
 				l.closeConn(c, ferr)
 				return
 			}
-			if n < len(l.scratch) && !peerHungUp {
+			if n < len(scratch) && !peerHungUp {
 				return
 			}
 			continue
@@ -360,6 +361,7 @@ func (l *beLoop) flushWrites(c *backendConn) {
 	for c.state != connClosed {
 		p := c.wbuf.unread()
 		if len(p) == 0 {
+			c.wbuf.releaseLarge()
 			l.wakeWaitingUploads(c)
 			return
 		}
@@ -398,7 +400,7 @@ func (l *beLoop) sendDirect(c *backendConn, p []byte) {
 			continue
 		}
 		if err == unix.EAGAIN {
-			c.wbuf.write(p)
+			c.wbuf.queue(p)
 			break
 		}
 		l.closeConn(c, err)

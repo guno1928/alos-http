@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"time"
 )
@@ -44,52 +45,68 @@ type Param struct {
 //	    resp.String(req.RemoteAddr)
 //	})
 type Request struct {
-	Method     string
-	Path       string
-	RawPath    string
-	Query      string
+	Method  string
+	Path    string
+	RawPath string
+	Query   string
+
 	Proto      string
 	Host       string
-	RemoteAddr string
-
-	Headers [][2]string
-	Body    []byte
-
-	Params     [8]Param
+	Headers    [][2]string
 	ParamCount int
+
+	Body      []byte
+	ctx       context.Context
+	cancelSrc *cancelSlot
+	server    *Server
+	h2Stream  *H2Stream
+
+	swFactory       streamWriterFactory
+	RemoteAddr      string
+	store           map[string]any
+	StreamID        uint32
+	headerCacheMask uint32
+	TLSVersion      uint16
+	expect          h1Expect
+	IsH2            bool
+	IsTLS           bool
+	hijacked        bool
+	h2WebSocket     bool
+	connTakenOver   bool
+	aliasesReadBuf  bool
+	queryParsed     bool
+	formParsed      bool
+	filesParsed     bool
+	cookiesParsed   bool
+
+	peerAddr        string
+	ownedRemoteAddr string
+	promoteBuf      []byte
+	promoteOff      int
+
+	peerCerts    []*x509.Certificate
+	ja4          string
+	cookiesCache []Cookie
+	streamCORS   streamCORSPolicy
 
 	StreamWriter StreamWriter
 	conn         net.Conn
-	ctx          context.Context
-	cancelSrc    *cancelSlot
-	swFactory    streamWriterFactory
-	streamCORS   streamCORSPolicy
-	h2Stream     *H2Stream
 	h2Tunnel     *h2StreamConn
 	bodyStream   *BodyReader
+	tlsReader    *TrafficAEAD
+	tlsWriter    *TrafficAEAD
 
-	tlsReader  *TrafficAEAD
-	tlsWriter  *TrafficAEAD
-	server     *Server
-	attachConn func(*Request) net.Conn
-
-	loopRateLimitRefusal rateLimitRefusal
-
+	attachConn    func(*Request) net.Conn
 	hdrBuf        []byte
 	hijackReadBuf []byte
-	cookiesCache  []Cookie
-	trailers      [][2]string
-	allow         string
+	queryCache    map[string][]string
 
-	promoteBuf      []byte
-	ownedRemoteAddr string
-	promoteOff      int
-	aliasesReadBuf  bool
-
-	store      map[string]any
-	queryCache map[string][]string
+	trailers   [][2]string
+	allow      string
 	formCache  map[string][]string
 	filesCache map[string][]FileHeader
+
+	loopRateLimitRefusal rateLimitRefusal
 
 	cachedCL      string
 	cachedConn    string
@@ -104,23 +121,7 @@ type Request struct {
 	cachedWSKey   string
 	cachedWSVer   string
 
-	StreamID        uint32
-	headerCacheMask uint32
-
-	TLSVersion uint16
-	expect     h1Expect
-	peerCerts  []*x509.Certificate
-	peerAddr   string
-
-	IsH2          bool
-	IsTLS         bool
-	hijacked      bool
-	h2WebSocket   bool
-	connTakenOver bool
-	queryParsed   bool
-	formParsed    bool
-	filesParsed   bool
-	cookiesParsed bool
+	Params [8]Param
 }
 
 // Context returns the request's context. Without SetContext it is cancelled
@@ -192,6 +193,7 @@ func (r *Request) Reset() {
 	r.IsTLS = false
 	r.TLSVersion = 0
 	r.peerCerts = nil
+	r.ja4 = ""
 	r.peerAddr = ""
 	for i := 0; i < r.ParamCount && i < len(r.Params); i++ {
 		r.Params[i] = Param{}
@@ -222,21 +224,7 @@ func (r *Request) Reset() {
 	r.attachConn = nil
 	r.connTakenOver = false
 	r.hijackReadBuf = nil
-	r.queryParsed = false
-	if len(r.queryCache) > 0 {
-		clear(r.queryCache)
-	}
-	r.formParsed = false
-	if len(r.formCache) > 0 {
-		clear(r.formCache)
-	}
-	r.filesParsed = false
-	if len(r.filesCache) > 0 {
-		clear(r.filesCache)
-	}
-	r.cookiesParsed = false
-	clear(r.cookiesCache)
-	r.cookiesCache = r.cookiesCache[:0]
+	r.resetParsedCaches()
 	r.ctx = nil
 	r.finishContext()
 	if len(r.store) > 0 {
@@ -309,21 +297,7 @@ func (r *Request) resetFastH1() {
 	r.attachConn = nil
 	r.connTakenOver = false
 	r.hijackReadBuf = nil
-	r.queryParsed = false
-	if len(r.queryCache) > 0 {
-		clear(r.queryCache)
-	}
-	r.formParsed = false
-	if len(r.formCache) > 0 {
-		clear(r.formCache)
-	}
-	r.filesParsed = false
-	if len(r.filesCache) > 0 {
-		clear(r.filesCache)
-	}
-	r.cookiesParsed = false
-	clear(r.cookiesCache)
-	r.cookiesCache = r.cookiesCache[:0]
+	r.resetParsedCaches()
 	r.ctx = nil
 	r.finishContext()
 	if len(r.store) > 0 {
@@ -340,6 +314,7 @@ func (r *Request) resetConnIdentity() {
 	r.RemoteAddr = ""
 	r.ownedRemoteAddr = ""
 	r.peerCerts = nil
+	r.ja4 = ""
 	r.TLSVersion = 0
 	r.IsTLS = false
 	r.IsH2 = false
@@ -622,6 +597,9 @@ func (r *Request) LastEventID() string { return r.Header("last-event-id") }
 //	r.GET("/users/:id/posts/:postID", func(req *core.Request, resp *core.Response) {
 //	    resp.String(req.ParamValue("id") + "/" + req.ParamValue("postID"))
 //	})
+//
+// The value is the path segment exactly as the client sent it. It is not
+// percent-decoded: /users/a%20b gives "a%20b". Use url.PathUnescape to decode it.
 func (r *Request) ParamValue(name string) string {
 	for i := 0; i < r.ParamCount; i++ {
 		if r.Params[i].Key == name {
@@ -684,6 +662,26 @@ func (r *Request) GetString(key string) string {
 	}
 	s, _ := v.(string)
 	return s
+}
+
+func (r *Request) resetParsedCaches() {
+	if r.queryParsed {
+		r.queryParsed = false
+		clear(r.queryCache)
+	}
+	if r.formParsed {
+		r.formParsed = false
+		clear(r.formCache)
+	}
+	if r.filesParsed {
+		r.filesParsed = false
+		clear(r.filesCache)
+	}
+	if r.cookiesParsed {
+		r.cookiesParsed = false
+		clear(r.cookiesCache)
+		r.cookiesCache = r.cookiesCache[:0]
+	}
 }
 
 func (r *Request) detachLazyCaches() {
@@ -758,6 +756,9 @@ func (r *Request) parseQueryLazy() {
 //	page := req.QueryParam("page")
 //	q := req.QueryParam("q")
 func (r *Request) QueryParam(key string) string {
+	if !r.queryParsed && len(r.Query) <= queryScanMaxLen {
+		return firstQueryValue(r.Query, key)
+	}
 	r.parseQueryLazy()
 	vals := r.queryCache[key]
 	if len(vals) == 0 {
@@ -824,6 +825,9 @@ func (r *Request) parseFilesLazy() {
 //	name := req.FormValue("name")
 //	email := req.FormValue("email")
 func (r *Request) FormValue(key string) string {
+	if !r.formParsed && len(r.Body) <= queryScanMaxLen && hasPrefixFold(r.Header("Content-Type"), "application/x-www-form-urlencoded") {
+		return strings.Clone(firstQueryValue(UnsafeString(r.Body), key))
+	}
 	r.parseFormLazy()
 	vals := r.formCache[key]
 	if len(vals) == 0 {

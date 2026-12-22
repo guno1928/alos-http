@@ -213,7 +213,7 @@ func TestPromoteFieldViewsMatchRequestLayout(t *testing.T) {
 	var r Request
 	stringSize := unsafe.Sizeof("")
 	named := []uintptr{unsafe.Offsetof(r.Method), unsafe.Offsetof(r.Path), unsafe.Offsetof(r.RawPath), unsafe.Offsetof(r.Query),
-		unsafe.Offsetof(r.Proto), unsafe.Offsetof(r.Host), unsafe.Offsetof(r.RemoteAddr)}
+		unsafe.Offsetof(r.Proto), unsafe.Offsetof(r.Host)}
 	if len(named) != len(promoteNamedFields{}) {
 		t.Fatalf("named view covers %d fields, Request has %d", len(promoteNamedFields{}), len(named))
 	}

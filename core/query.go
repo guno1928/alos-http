@@ -67,3 +67,47 @@ func parseQueryString(query string) map[string][]string {
 	}
 	return m
 }
+
+const queryScanMaxLen = 4096
+
+func queryKeyMatches(raw, key string) bool {
+	matched := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c == '+':
+			c = ' '
+		case c == '%' && i+2 < len(raw) && hexValid[raw[i+1]] && hexValid[raw[i+2]]:
+			c = hexLookup[raw[i+1]]<<4 | hexLookup[raw[i+2]]
+			i += 2
+		}
+		if matched == len(key) || key[matched] != c {
+			return false
+		}
+		matched++
+	}
+	return matched == len(key)
+}
+
+func firstQueryValue(query, key string) string {
+	for count := 0; len(query) > 0 && count < maxQueryParams; {
+		pair := query
+		if end := indexByte(query, '&'); end >= 0 {
+			pair, query = query[:end], query[end+1:]
+		} else {
+			query = ""
+		}
+		if pair == "" {
+			continue
+		}
+		count++
+		name, value := pair, ""
+		if eq := indexByte(pair, '='); eq >= 0 {
+			name, value = pair[:eq], pair[eq+1:]
+		}
+		if queryKeyMatches(name, key) {
+			return urlDecode(value)
+		}
+	}
+	return ""
+}

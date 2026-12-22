@@ -182,8 +182,8 @@ func (c *tls12TestClient) finish(ems bool) {
 func (c *tls12TestClient) installKeys() {
 	serverRandom := c.serverHello[6:38]
 	cwk, swk, civ, siv := tls12KeyBlock(sha256.New, c.master, c.random[:], serverRandom, 16, 4)
-	wAead, _ := newGCM(cwk)
-	rAead, _ := newGCM(swk)
+	wAead, _ := newAESGCM(cwk)
+	rAead, _ := newAESGCM(swk)
 	c.writer = &tls12AEAD{aead: wAead, iv: civ}
 	c.reader = &tls12AEAD{aead: rAead, iv: siv}
 }

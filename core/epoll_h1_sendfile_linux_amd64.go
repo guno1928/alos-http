@@ -104,7 +104,7 @@ func (c *epollConn) h1PumpFile(sw *epollH1StreamWriter) {
 		c.h1SealFile(sw)
 		return
 	}
-	if c.writeSent < len(c.writeBuf) && (len(c.bodyOut) > 0 || sw.fileLeft > h1OutSocketHighMark || !c.h1SendHeadMore()) {
+	if c.writeSent < len(c.writeBuf) && (len(c.bodyOut) > 0 || sw.fileLeft > h1SendFileWithHeadMax || !c.h1SendHeadMore()) {
 		return
 	}
 	progressed := false

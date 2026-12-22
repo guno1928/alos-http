@@ -77,7 +77,10 @@ type Cookie struct {
 	Partitioned bool
 }
 
-const maxCookiePairs = 1000
+const (
+	maxCookiePairs = 1000
+	cookieStackLen = 384
+)
 
 func parseCookieHeader(header string) []Cookie {
 	return appendCookieHeader(nil, header, maxCookiePairs)
@@ -134,46 +137,50 @@ func cookieAttributeSafe(s string) string {
 
 // String serializes the cookie into a Set-Cookie header value, stripping CR, LF, NUL and ";" bytes from Name, Value, Path, and Domain.
 func (c *Cookie) String() string {
-	var b strings.Builder
-	b.WriteString(cookieAttributeSafe(c.Name))
-	b.WriteByte('=')
-	b.WriteString(cookieAttributeSafe(c.Value))
+	var stack [cookieStackLen]byte
+	return string(c.appendTo(stack[:0]))
+}
+
+func (c *Cookie) appendTo(b []byte) []byte {
+	b = append(b, cookieAttributeSafe(c.Name)...)
+	b = append(b, '=')
+	b = append(b, cookieAttributeSafe(c.Value)...)
 	if c.Path != "" {
-		b.WriteString("; Path=")
-		b.WriteString(cookieAttributeSafe(c.Path))
+		b = append(b, "; Path="...)
+		b = append(b, cookieAttributeSafe(c.Path)...)
 	}
 	if c.Domain != "" {
-		b.WriteString("; Domain=")
-		b.WriteString(cookieAttributeSafe(c.Domain))
+		b = append(b, "; Domain="...)
+		b = append(b, cookieAttributeSafe(c.Domain)...)
 	}
 	if c.MaxAge > 0 {
-		b.WriteString("; Max-Age=")
-		b.WriteString(strconv.Itoa(c.MaxAge))
+		b = append(b, "; Max-Age="...)
+		b = strconv.AppendInt(b, int64(c.MaxAge), 10)
 	} else if c.MaxAge < 0 {
-		b.WriteString("; Max-Age=0")
+		b = append(b, "; Max-Age=0"...)
 	}
 	if !c.Expires.IsZero() {
-		b.WriteString("; Expires=")
-		b.WriteString(c.Expires.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT"))
+		b = append(b, "; Expires="...)
+		b = c.Expires.UTC().AppendFormat(b, "Mon, 02 Jan 2006 15:04:05 GMT")
 	}
 	if c.HttpOnly {
-		b.WriteString("; HttpOnly")
+		b = append(b, "; HttpOnly"...)
 	}
 	if c.Secure || c.Partitioned {
-		b.WriteString("; Secure")
+		b = append(b, "; Secure"...)
 	}
 	switch c.SameSite {
 	case SameSiteLax:
-		b.WriteString("; SameSite=Lax")
+		b = append(b, "; SameSite=Lax"...)
 	case SameSiteStrict:
-		b.WriteString("; SameSite=Strict")
+		b = append(b, "; SameSite=Strict"...)
 	case SameSiteNone:
-		b.WriteString("; SameSite=None")
+		b = append(b, "; SameSite=None"...)
 	}
 	if c.Partitioned {
-		b.WriteString("; Partitioned")
+		b = append(b, "; Partitioned"...)
 	}
-	return b.String()
+	return b
 }
 
 func deleteCookieString(name, path, domain string) string {

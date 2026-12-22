@@ -444,7 +444,7 @@ func TestH2BodyBufClasses(t *testing.T) {
 		t.Fatal("a buffer that already fits was replaced")
 	}
 	stream.reserveBody(h2BodyBufMaxCap + 1)
-	if len(stream.Body) != 0 || cap(stream.Body) != h2BodyBufMaxCap+1 {
+	if len(stream.Body) != 0 || cap(stream.Body) < h2BodyBufMaxCap+1 {
 		t.Fatalf("large body buffer: len %d cap %d", len(stream.Body), cap(stream.Body))
 	}
 }

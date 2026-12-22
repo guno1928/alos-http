@@ -20,7 +20,8 @@ func (c *epollConn) reserveH1BodyRead(need, maxRead int) {
 	}
 	target := c.reqBodyCopy[:cap(c.reqBodyCopy)]
 	if len(target) < want {
-		target = make([]byte, want)
+		target = acquireBuf(want)
+		target = target[:cap(target)]
 	}
 	unread := copy(target, c.readBuf[c.h1Off:c.readN])
 	c.reqBodyCopy = nil
@@ -41,7 +42,7 @@ func (c *epollConn) reserveH1AppBody(want int) {
 	}
 	target := c.reqBodyCopy[:0]
 	if cap(target) < want {
-		target = make([]byte, 0, want)
+		target = acquireBuf(want)
 	}
 	target = append(target, c.appBuf[c.appBufOff:]...)
 	c.reqBodyCopy = c.appBuf[:0]
@@ -70,7 +71,8 @@ func (c *epollConn) handOverH1Body(data []byte, headerEnd, bodyEnd int) []byte {
 		next = c.worker.acquireReadBuf()
 	}
 	if len(next) < len(rest)+plainReadMinFree {
-		next = make([]byte, len(rest)+plainReadMinFree)
+		next = acquireBuf(len(rest) + plainReadMinFree)
+		next = next[:cap(next)]
 	}
 	unread := copy(next, rest)
 	c.reqBodyCopy = c.readBuf[:0]

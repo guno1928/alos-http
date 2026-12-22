@@ -3,8 +3,6 @@
 package core
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"hash"
@@ -98,16 +96,8 @@ func (t *tlsTransport) keyLen() int {
 func (t *tlsTransport) makeKey(secret []byte) aeadKey {
 	keyBytes := t.hkdfExpandLabel(secret, "key", nil, t.keyLen())
 	ivBytes := t.hkdfExpandLabel(secret, "iv", nil, 12)
-	block, err := aes.NewCipher(keyBytes)
-	if err != nil {
-		panic(err)
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		panic(err)
-	}
 	var k aeadKey
-	k.aead = aead
+	k.aead = newGCMFromKey(keyBytes)
 	copy(k.iv[:], ivBytes)
 	return k
 }

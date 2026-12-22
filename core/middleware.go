@@ -8,9 +8,12 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
+	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -34,10 +37,12 @@ func Recovery() MiddlewareFunc {
 func Logger() MiddlewareFunc {
 	return func(next HandlerFunc) HandlerFunc {
 		return func(req *Request, resp *Response) {
-			start := time.Now()
+			start := MonotonicNanotime()
 			next(req, resp)
-			elapsed := time.Since(start)
-			req.server.logger().Info("request", "proto", req.Proto, "method", req.Method, "path", req.Path, "status", resp.StatusCode, "elapsed", elapsed)
+			elapsed := time.Duration(MonotonicNanotime() - start)
+			req.server.logger().LogAttrs(context.Background(), slog.LevelInfo, "request",
+				slog.String("proto", req.Proto), slog.String("method", req.Method), slog.String("path", req.Path),
+				slog.Int("status", resp.StatusCode), slog.Duration("elapsed", elapsed))
 		}
 	}
 }
@@ -495,7 +500,7 @@ func applyNormalizedCompression(req *Request, resp *Response, cfg *CompressConfi
 	if req.Method == "HEAD" {
 		body = resp.bodyBytesUnsafe()
 	}
-	if len(body) < minSize {
+	if len(body) < minSize || alreadyCompressedType(responseContentType(resp)) {
 		return
 	}
 	if responseHasHeader(resp.Headers, "content-encoding") || responseHasHeader(resp.Headers, "content-range") {
@@ -561,125 +566,138 @@ func (w *bytesWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+type stringArena struct{ buf []byte }
+
+func (a *stringArena) own(s *string) {
+	if *s == "" {
+		return
+	}
+	start := len(a.buf)
+	a.buf = append(a.buf, *s...)
+	*s = UnsafeString(a.buf[start:])
+}
+
+func (a *stringArena) ownRequestStrings(r *Request) {
+	for _, field := range [...]*string{
+		&r.Method, &r.Path, &r.RawPath, &r.Query, &r.Proto, &r.Host, &r.RemoteAddr,
+		&r.cachedCL, &r.cachedConn, &r.cachedTE, &r.cachedHost, &r.cachedAE, &r.cachedOrigin,
+		&r.cachedXFF, &r.cachedXRI, &r.cachedAuth, &r.cachedUpgrade, &r.cachedWSKey, &r.cachedWSVer,
+	} {
+		a.own(field)
+	}
+	for i := range r.Headers {
+		a.own(&r.Headers[i][0])
+		a.own(&r.Headers[i][1])
+	}
+	for i := 0; i < r.ParamCount && i < len(r.Params); i++ {
+		a.own(&r.Params[i].Key)
+		a.own(&r.Params[i].Value)
+	}
+}
+
+type timeoutRun struct {
+	req      Request
+	resp     Response
+	headers  [][2]string
+	body     []byte
+	strings  stringArena
+	done     chan struct{}
+	panicked bool
+}
+
+const (
+	timeoutRunKeepBody = 64 << 10
+	timeoutRunMinArena = 256
+)
+
+var timeoutRunPool = sync.Pool{New: func() any { return &timeoutRun{done: make(chan struct{}, 1)} }}
+
+func (run *timeoutRun) detach(req *Request) {
+	run.req = *req
+	tmp := &run.req
+	run.headers = append(run.headers[:0], req.Headers...)
+	tmp.Headers = run.headers
+	run.body = append(run.body[:0], req.Body...)
+	tmp.Body = nil
+	if len(run.body) > 0 {
+		tmp.Body = run.body
+	}
+	run.strings.buf = make([]byte, 0, max(len(run.strings.buf), timeoutRunMinArena))
+	run.strings.ownRequestStrings(tmp)
+	tmp.store = nil
+	if len(req.store) > 0 {
+		tmp.store = maps.Clone(req.store)
+	}
+	tmp.StreamWriter = nil
+	tmp.swFactory = nil
+	tmp.h2Stream = nil
+	tmp.h2Tunnel = nil
+	tmp.conn = nil
+	tmp.tlsReader = nil
+	tmp.tlsWriter = nil
+	tmp.hdrBuf = nil
+	tmp.attachConn = nil
+	tmp.detachLazyCaches()
+	run.resp.Reset()
+	run.resp.lazyReq = tmp
+	run.resp.deferred = &deferredSend{}
+}
+
+func (run *timeoutRun) serve(next HandlerFunc) {
+	defer func() {
+		if r := recover(); r != nil {
+			run.req.server.reportPanic(&run.req, r)
+			run.panicked = true
+		}
+		run.done <- struct{}{}
+	}()
+	next(&run.req, &run.resp)
+}
+
+func (run *timeoutRun) deliver(req *Request, resp *Response) {
+	if run.panicked {
+		resp.Status(500).String("Internal Server Error")
+		return
+	}
+	resp.StatusCode = run.resp.StatusCode
+	resp.ContentType = run.resp.ContentType
+	resp.SetBody(run.resp.GetBody())
+	for _, h := range run.resp.Headers {
+		resp.SetHeader(h[0], h[1])
+	}
+	run.resp.runDeferredSend(req, resp)
+}
+
+func (run *timeoutRun) recycle() {
+	run.resp.Reset()
+	run.req = Request{}
+	run.panicked = false
+	clear(run.headers)
+	if cap(run.body) > timeoutRunKeepBody {
+		run.body = nil
+	}
+	timeoutRunPool.Put(run)
+}
+
 // Timeout returns middleware that runs the handler with a deadline of d and responds 504 Gateway Timeout if it has not completed in time.
 //
 // Example: app.Use(Timeout(5 * time.Second))
 // Example: app.Use(Timeout(100 * time.Millisecond))
 // Example: app.Use(Timeout(time.Minute))
-func cloneDetachedStrings(r *Request) {
-	r.Method = strings.Clone(r.Method)
-	r.Path = strings.Clone(r.Path)
-	r.RawPath = strings.Clone(r.RawPath)
-	r.Query = strings.Clone(r.Query)
-	r.Proto = strings.Clone(r.Proto)
-	r.Host = strings.Clone(r.Host)
-	r.RemoteAddr = strings.Clone(r.RemoteAddr)
-	r.cachedCL = strings.Clone(r.cachedCL)
-	r.cachedConn = strings.Clone(r.cachedConn)
-	r.cachedTE = strings.Clone(r.cachedTE)
-	r.cachedHost = strings.Clone(r.cachedHost)
-	r.cachedAE = strings.Clone(r.cachedAE)
-	r.cachedOrigin = strings.Clone(r.cachedOrigin)
-	r.cachedXFF = strings.Clone(r.cachedXFF)
-	r.cachedXRI = strings.Clone(r.cachedXRI)
-	r.cachedAuth = strings.Clone(r.cachedAuth)
-	r.cachedUpgrade = strings.Clone(r.cachedUpgrade)
-	r.cachedWSKey = strings.Clone(r.cachedWSKey)
-	r.cachedWSVer = strings.Clone(r.cachedWSVer)
-	for i := range r.Headers {
-		r.Headers[i][0] = strings.Clone(r.Headers[i][0])
-		r.Headers[i][1] = strings.Clone(r.Headers[i][1])
-	}
-	for i := 0; i < r.ParamCount && i < len(r.Params); i++ {
-		r.Params[i].Key = strings.Clone(r.Params[i].Key)
-		r.Params[i].Value = strings.Clone(r.Params[i].Value)
-	}
-}
-
 func Timeout(d time.Duration) MiddlewareFunc {
 	return func(next HandlerFunc) HandlerFunc {
 		return func(req *Request, resp *Response) {
-			done := make(chan struct{}, 1)
-			tmpReq := *req
-			tmpReq.Params = req.Params
-			tmpReq.ParamCount = req.ParamCount
-			if len(req.Headers) > 0 {
-				tmpReq.Headers = append(make([][2]string, 0, len(req.Headers)), req.Headers...)
-			} else {
-				tmpReq.Headers = nil
-			}
-			if len(req.Body) > 0 {
-				tmpReq.Body = append([]byte(nil), req.Body...)
-			} else {
-				tmpReq.Body = nil
-			}
-			cloneDetachedStrings(&tmpReq)
-			if len(req.store) > 0 {
-				clonedStore := make(map[string]any, len(req.store))
-				for k, v := range req.store {
-					clonedStore[k] = v
-				}
-				tmpReq.store = clonedStore
-			} else {
-				tmpReq.store = nil
-			}
-			tmpReq.StreamWriter = nil
-			tmpReq.swFactory = nil
-			tmpReq.h2Stream = nil
-			tmpReq.h2Tunnel = nil
-			tmpReq.conn = nil
-			tmpReq.tlsReader = nil
-			tmpReq.tlsWriter = nil
-			tmpReq.hdrBuf = nil
-			tmpReq.attachConn = nil
-			tmpReq.detachLazyCaches()
+			run := timeoutRunPool.Get().(*timeoutRun)
+			run.detach(req)
 			ctx, cancel := context.WithTimeout(req.Context(), d)
 			defer cancel()
-			tmpReq.ctx = ctx
-			tmpResp := ResponsePool.Get().(*Response)
-			tmpResp.Reset()
-			tmpResp.lazyReq = &tmpReq
-			tmpResp.deferred = &deferredSend{}
-
-			var timedOut atomic.Bool
-			var panicked bool
-
-			go func() {
-				defer func() {
-					if r := recover(); r != nil {
-						tmpReq.server.reportPanic(&tmpReq, r)
-						panicked = true
-					}
-					done <- struct{}{}
-				}()
-				next(&tmpReq, tmpResp)
-			}()
+			run.req.ctx = ctx
+			go run.serve(next)
 			select {
-			case <-done:
-				if panicked {
-					tmpResp.Reset()
-					releaseResponseToPool(tmpResp)
-					resp.Status(500).String("Internal Server Error")
-					return
-				}
-				if !timedOut.Load() {
-					resp.StatusCode = tmpResp.StatusCode
-					resp.ContentType = tmpResp.ContentType
-					resp.SetBody(tmpResp.GetBody())
-					for i := range tmpResp.Headers {
-						resp.SetHeader(tmpResp.Headers[i][0], tmpResp.Headers[i][1])
-					}
-					tmpResp.runDeferredSend(req, resp)
-					tmpResp.Reset()
-					releaseResponseToPool(tmpResp)
-				}
+			case <-run.done:
+				run.deliver(req, resp)
+				run.recycle()
 			case <-ctx.Done():
-				timedOut.Store(true)
-				go func() {
-					<-done
-					tmpResp.Reset()
-					releaseResponseToPool(tmpResp)
-				}()
 				resp.Status(504).String("Gateway Timeout")
 			}
 		}

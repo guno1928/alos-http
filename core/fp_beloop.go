@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/guno1928/turbo"
+	"golang.org/x/sys/unix"
 )
 
 // Backend sockets can share an epoll set with client sockets, so registrations
@@ -72,7 +73,13 @@ func (l *beLoop) init(ep int, cfg *fpConfig, sink beSink) {
 	l.idle = make(map[poolKey]*fpIdleList)
 	l.h2conns = make(map[poolKey]*backendConn)
 	l.dnsInflight = make(map[string]*backendConn)
-	l.scratch = make([]byte, loopScratchSize)
+}
+
+func (l *beLoop) readScratch() []byte {
+	if l.scratch == nil {
+		l.scratch = make([]byte, loopScratchSize)
+	}
+	return l.scratch
 }
 
 func (l *beLoop) nowNano() int64 {
@@ -114,13 +121,13 @@ func (l *beLoop) startExchange(ex *Exchange) {
 		return
 	}
 	idle := l.idle[ex.key]
-	for ex.body == nil && idle != nil && len(idle.conns) > 0 {
+	for ex.body == nil && !ex.retried && idle != nil && len(idle.conns) > 0 {
 		c := idle.pop()
 		c.inIdle = false
 		if c.state != connReady {
 			continue
 		}
-		if now > c.idleDeadline {
+		if now > c.idleDeadline || (!ex.replayable && c.peerSpokeWhileIdle()) {
 			l.closeConn(c, nil)
 			continue
 		}
@@ -129,6 +136,12 @@ func (l *beLoop) startExchange(ex *Exchange) {
 		return
 	}
 	l.newConn(ex)
+}
+
+func (c *backendConn) peerSpokeWhileIdle() bool {
+	var probe [1]byte
+	_, _, err := unix.Recvfrom(c.fd, probe[:], unix.MSG_PEEK|unix.MSG_DONTWAIT)
+	return err != unix.EAGAIN
 }
 
 func (l *beLoop) newTransport(ex *Exchange) transport {

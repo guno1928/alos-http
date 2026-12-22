@@ -14,6 +14,19 @@ func (bb *byteBuffer) write(p []byte) {
 	bb.b = append(bb.b, p...)
 }
 
+func (bb *byteBuffer) queue(p []byte) {
+	if len(bb.b)+len(p) > cap(bb.b) {
+		bb.compact()
+	}
+	bb.b = growPooled(bb.b, p)
+}
+
+func (bb *byteBuffer) releaseLarge() {
+	if len(bb.b) == 0 && cap(bb.b) >= bodyPoolMinCap {
+		bb.b = recycleBodyBuf(bb.b)
+	}
+}
+
 func (bb *byteBuffer) unread() []byte {
 	return bb.b[bb.r:]
 }

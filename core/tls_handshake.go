@@ -471,6 +471,8 @@ type ParsedClientHello struct {
 	groupsOverflow        []uint16
 	sigSchemesOverflow    []uint16
 	lastServerName        string
+	extensionTypes        [maxClientHelloExtensions]uint16
+	extensionCount        int
 }
 
 // SupportsTLS13 reports whether the client advertised TLS 1.3 (0x0304) in its supported_versions extension.
@@ -491,6 +493,7 @@ func (ch *ParsedClientHello) Reset() {
 	ch.X25519PubKey = nil
 	ch.ALPNProtos = nil
 	ch.ServerName = ""
+	ch.extensionCount = 0
 	ch.SupportedVersions = nil
 	ch.SupportedGroups = nil
 	ch.SignatureSchemes = nil
@@ -651,6 +654,8 @@ func ParseClientHello(data []byte, result *ParsedClientHello) error {
 		if seen.seenBefore(extType) {
 			return ErrDuplicateExtension
 		}
+		result.extensionTypes[extCount] = extType
+		result.extensionCount = extCount + 1
 		extData := exts[i : i+extLen]
 
 		switch extType {

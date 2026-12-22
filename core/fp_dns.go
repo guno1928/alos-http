@@ -272,8 +272,9 @@ func (l *beLoop) sendDNSQuery(c *backendConn) error {
 }
 
 func (l *beLoop) dnsReadable(c *backendConn) {
+	datagram := l.readScratch()[:dnsMaxDatagram]
 	for c.state == connResolving {
-		n, from, err := unix.Recvfrom(c.fd, l.scratch[:dnsMaxDatagram], 0)
+		n, from, err := unix.Recvfrom(c.fd, datagram, 0)
 		if err == unix.EAGAIN {
 			return
 		}
@@ -288,7 +289,7 @@ func (l *beLoop) dnsReadable(c *backendConn) {
 		if !fpDNSFromServer(from, fpDNSServers[q.server]) {
 			continue
 		}
-		addr, ttl, perr := fpParseDNSResponse(l.scratch[:n], q.id, q.qtype, q.host)
+		addr, ttl, perr := fpParseDNSResponse(datagram[:n], q.id, q.qtype, q.host)
 		switch perr {
 		case nil:
 			fpStoreDNSAnswer(q.host, addr, ttl, l.nowNano())

@@ -133,6 +133,10 @@ func (w *epollWorker) exchangeDone(ex *Exchange) {
 	if px.starting {
 		return
 	}
+	if px.h2Relay != nil {
+		w.finishH2Relay(px, ex.err)
+		return
+	}
 	if px.b != nil {
 		px.b.ActiveConns.Add(-1)
 	}
@@ -154,9 +158,6 @@ func (w *epollWorker) exchangeDone(ex *Exchange) {
 		return
 	}
 	body := ex.resp.Body
-	if px.h2Streamed {
-		body = px.h2Body
-	}
 	status, headers, hooked, hookOK := w.applyResponseHook(px, ex.resp.Status, ex.resp.headers())
 	if !hookOK {
 		px.b = nil
@@ -178,28 +179,10 @@ func (w *epollWorker) exchangeDone(ex *Exchange) {
 }
 
 // shouldStreamResponse keeps small, known-length responses buffered so a failed
-// attempt can still be retried and the cache has a body to store. Anything
-// larger, or of unknown length, is relayed as it arrives.
+// attempt can still be retried. Anything larger, or of unknown length, is relayed
+// as it arrives.
 func (w *epollWorker) shouldStreamResponse(c *backendConn, contentLen int64) bool {
-	if c.cur == nil {
-		return false
-	}
-	px := proxyExchangeOf(c.cur)
-	if px.h2Stream != nil {
-		return w.admitH2Response(px, contentLen)
-	}
-	// A response of unknown length has to be relayed; there is no way to know
-	// whether it would ever fit anywhere.
-	if contentLen < 0 {
-		return true
-	}
-	// A cacheable response that the cache would accept is buffered so it can
-	// actually be stored. Without this a CDN silently stops caching everything
-	// above the buffering threshold, which is the opposite of what it wants.
-	if px.mayCache && contentLen <= px.cache.maxCacheableSize() {
-		return false
-	}
-	return contentLen > proxyBufferedResponseLimit
+	return c.cur != nil && (contentLen < 0 || contentLen > proxyBufferedResponseLimit)
 }
 
 // beginStreamResponse emits the response head and switches the exchange to
@@ -211,16 +194,14 @@ func (w *epollWorker) beginStreamResponse(c *backendConn, p *h1Parser, contentLe
 	}
 	px := proxyExchangeOf(ex)
 	if px.h2Stream != nil {
-		if r := px.refusal; r.status != 0 {
-			w.refuseResponse(c, px, r)
-		}
+		w.beginH2Relay(c, px, p, contentLen)
 		return
 	}
 	cc := px.c
 	if cc == nil || cc.generation != px.cGen || cc.fd < 0 {
 		return
 	}
-	status, headers, _, hookOK := w.applyResponseHook(px, p.status, respHeaders{raw: p.hdr})
+	status, headers, hooked, hookOK := w.applyResponseHook(px, p.status, respHeaders{raw: p.hdr})
 	if !hookOK {
 		w.refuseResponse(c, px, proxyRefusedHookFailed)
 		return
@@ -235,15 +216,22 @@ func (w *epollWorker) beginStreamResponse(c *backendConn, p *h1Parser, contentLe
 		cc.writeBuf = cc.sealTLSAppData(cc.writeBuf, scratch)
 	}
 
+	if contentLen >= 0 || p.chunked {
+		w.beginCapture(px, status, headers, hooked)
+	}
 	px.streaming = true
 	px.streamChunked = contentLen < 0
 	px.headersOut = true
+	px.releaseAnsweredBackend(p.status)
+	w.flush(cc)
+}
+
+func (px *proxyExchange) releaseAnsweredBackend(status int) {
 	if px.b != nil {
 		px.b.ActiveConns.Add(-1)
-		px.ds.outlier.recordStatus(px.b, p.status)
+		px.ds.outlier.recordStatus(px.b, status)
 		px.b = nil
 	}
-	w.flush(cc)
 }
 
 // streamResponseChunk relays one body chunk and applies backpressure: when the
@@ -255,7 +243,7 @@ func (w *epollWorker) streamResponseChunk(c *backendConn, data []byte) {
 	}
 	px := proxyExchangeOf(ex)
 	if px.h2Stream != nil {
-		w.bufferH2Chunk(c, px, data)
+		w.relayH2Chunk(c, px, data)
 		return
 	}
 	cc := px.c
@@ -263,18 +251,26 @@ func (w *epollWorker) streamResponseChunk(c *backendConn, data []byte) {
 		w.be.closeConn(c, errFPClientClosed)
 		return
 	}
+	px.captureChunk(data)
 	switch {
 	case px.streamChunked && !cc.tls:
+		cc.dropSentOutput(len(data))
 		cc.writeBuf = appendChunkFrame(cc.writeBuf, data)
 	case px.streamChunked:
 		scratch := w.beScratch[:0]
 		scratch = appendChunkFrame(scratch, data)
 		w.beScratch = scratch[:0]
 		w.clientAppend(cc, scratch)
-	default:
+	case cc.tls:
 		w.clientAppend(cc, data)
+	default:
+		cc.bodyOut = data
 	}
 	w.flush(cc)
+	if unsent := cc.bodyOut; len(unsent) > 0 {
+		cc.bodyOut = nil
+		w.clientAppend(cc, unsent)
+	}
 	if cc.fd >= 0 && len(cc.writeBuf)-cc.writeSent > proxyStreamHighWater && cc.pausedBackend == nil {
 		cc.pausedBackend = c
 		w.be.pauseBackendRead(c)
@@ -301,6 +297,7 @@ func (w *epollWorker) proxyEndStream(px *proxyExchange) {
 		w.pxPut(px)
 		return
 	}
+	w.storeCapture(px)
 	if px.streamChunked {
 		w.clientAppend(cc, []byte("0\r\n\r\n"))
 	}

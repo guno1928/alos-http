@@ -225,9 +225,9 @@ var timeNow = time.Now
 //
 //	Example: Debug: true.
 //
-// LogRequests logs every accepted and closed connection; defaults to true.
+// LogRequests logs one line for every HTTP/1 and HTTP/2 request before its handler runs; defaults to false. It costs most of the server's throughput.
 //
-//	Example: LogRequests: false silences per-connection logs.
+//	Example: LogRequests: true.
 //
 // ShutdownTimeout bounds graceful shutdown when the caller's context has no deadline; 0 applies a 30s default and a negative value leaves the caller's context as the only bound.
 //
@@ -264,6 +264,13 @@ var timeNow = time.Now
 // routes marked with Route.Inline. InlineHandlers takes precedence.
 //
 //	Example: DisableInlineHandlers: true.
+//
+// GCHeadroomBytes is how much garbage may build up before a collection while the
+// server is busy; 0 uses 32 MiB, at most 1/8 of the container's memory limit, and a
+// negative value leaves the garbage collector alone. It is given back once traffic
+// stops, and is never used when GOGC or GOMEMLIMIT is set.
+//
+//	Example: GCHeadroomBytes: 16 << 20.
 //
 // WebSocketOriginMode controls Origin validation for WebSocket upgrades; defaults to WSOriginSameOrigin.
 //
@@ -318,6 +325,7 @@ type Config struct {
 	TLSClientAuth          ClientAuthType
 	TLSClientCAs           *x509.CertPool
 	DisableOCSPStapling    bool
+	JA4Fingerprint         bool
 	Logger                 *slog.Logger
 	OnPanic                func(req *Request, recovered any, stack []byte)
 	AcceptFilter           func(ip netip.Addr) bool
@@ -352,11 +360,12 @@ type Config struct {
 	WSWriteTimeout          time.Duration
 	WebSocketOriginMode     WSOriginMode
 	WebSocketAllowedOrigins []string
+	GCHeadroomBytes         int64
 }
 
 const minPreallocFloor = 1_024
 
-// DefaultConfig returns a Config with sensible defaults: it listens on ":8443" with a 120s idle timeout, 30s handshake and shutdown timeouts, an 8 KiB header limit, gzip level 2, and request logging enabled.
+// DefaultConfig returns a Config with sensible defaults: it listens on ":8443" with a 120s idle timeout, 30s handshake and shutdown timeouts, an 8 KiB header limit, and gzip level 2.
 func DefaultConfig() Config {
 	return Config{
 		Addr:                 ":8443",
@@ -379,7 +388,6 @@ func DefaultConfig() Config {
 		WorkerCount:          0,
 		Listeners:            0,
 		Debug:                false,
-		LogRequests:          true,
 		ShutdownTimeout:      30 * time.Second,
 	}
 }
@@ -634,7 +642,7 @@ type Server struct {
 	certStore         *CertStore
 	fallbackTLS       atomic.Pointer[tls.Config]
 	proxy             atomic.Pointer[ProxyEngine]
-	proxyDomains      []DomainConfig
+	h2Memory          h2MemoryUse
 	httpRouter        atomic.Pointer[HTTPRouter]
 	corsEngine        atomic.Pointer[CORSEngine]
 	rateLimitEngine   atomic.Pointer[RateLimitEngine]
@@ -892,7 +900,7 @@ func (s *Server) SetDebug(on bool) {
 	SetDebugFlag(on)
 }
 
-// SetLogRequests toggles per-connection request logging at runtime.
+// SetLogRequests toggles per-request logging at runtime.
 //
 // Example: s.SetLogRequests(false)
 // Example: s.SetLogRequests(true)
@@ -1581,7 +1589,7 @@ func (s *Server) computeFastDispatch() {
 	rootFast := s.rootFastEligible()
 	fast := rootFast && s.config.MaxConcurrentReqs <= 0
 	s.fastDispatch.Store(fast)
-	memoizeRoot := rootFast && !s.clientAuthConfigured()
+	memoizeRoot := rootFast && !s.clientAuthConfigured() && !s.config.JA4Fingerprint
 	s.computePlainRootFastResponse(memoizeRoot)
 	s.computeH2RootFastResponse(memoizeRoot)
 }
@@ -1792,9 +1800,6 @@ func (s *Server) Proxy() *ProxyEngine {
 // Example: s.AddProxyDomain(DomainConfig{Domain: "api.example.com", Backends: []BackendConfig{{Addr: "10.0.0.1:8080", Weight: 3}, {Addr: "10.0.0.2:8080", Weight: 1}}, Balancer: LBWeightedRR, MaxRetries: 2, HealthCheck: HealthCheckConfig{Path: "/health", Interval: 10 * time.Second, Timeout: 2 * time.Second}})
 func (s *Server) AddProxyDomain(cfg DomainConfig) {
 	s.ensureProxyEngine().AddDomain(cfg)
-	s.runtimeSetupMu.Lock()
-	s.proxyDomains = append(s.proxyDomains, cfg)
-	s.runtimeSetupMu.Unlock()
 	s.computeFastDispatch()
 }
 

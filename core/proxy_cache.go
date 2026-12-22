@@ -9,6 +9,7 @@ import (
 	"io"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,7 +26,7 @@ import (
 //
 //	Example: PathPrefix: "/api/".
 //
-// MaxAge is the TTL applied to entries matched by this rule; 0 falls back to ProxyCacheConfig.DefaultMaxAge.
+// MaxAge is the TTL applied to entries matched by this rule, overriding the origin's own max-age; 0 falls back to ProxyCacheConfig.DefaultMaxAge.
 //
 //	Example: MaxAge: 10 * time.Minute.
 //
@@ -65,7 +66,8 @@ type CacheRule struct {
 //	Example: MaxEntrySize: 8 << 20.
 //
 // DefaultMaxAge is the TTL used when Rules is empty, or for a matching rule with
-// MaxAge unset; 0 defaults to 5 minutes.
+// MaxAge unset; 0 defaults to 5 minutes. A shorter s-maxage or max-age sent by the
+// origin wins over it.
 //
 //	Example: DefaultMaxAge: 10 * time.Minute.
 //
@@ -111,7 +113,10 @@ type ProxyCacheConfig struct {
 	CompressMinLen int
 }
 
-const defaultProxyCacheMaxEntries = 10000
+const (
+	defaultProxyCacheMaxEntries = 10000
+	proxyCacheKeyStackLen       = 256
+)
 
 // DefaultProxyCacheConfig returns a ProxyCacheConfig with sensible defaults:
 // 4 MB max entry, 5 minute TTL, 256 MB total, 10k entries, gzip compression
@@ -203,25 +208,7 @@ type ProxyCache struct {
 // MaxEntries to their defaults, and starts a background goroutine that periodically
 // evicts expired entries.
 func NewProxyCache(cfg ProxyCacheConfig) *ProxyCache {
-	if cfg.CompressLevel < 1 || cfg.CompressLevel > 9 {
-		cfg.CompressLevel = defaultCompressLevel
-	}
-	if cfg.CompressMinLen <= 0 {
-		cfg.CompressMinLen = 512
-	}
-	if cfg.DefaultMaxAge <= 0 {
-		cfg.DefaultMaxAge = 5 * time.Minute
-	}
-	if cfg.MaxEntrySize <= 0 {
-		cfg.MaxEntrySize = 4 << 20
-	}
-	if cfg.MaxTotalBytes <= 0 {
-		cfg.MaxTotalBytes = 256 << 20
-	}
-	if cfg.MaxEntries == 0 {
-		cfg.MaxEntries = defaultProxyCacheMaxEntries
-	}
-
+	cfg = cfg.withDefaults()
 	pc := &ProxyCache{
 		entries:   alosmap.NewTypedSized[string, *cacheEntry](10000, 0).Prealloc(256),
 		stopCh:    make(chan struct{}),
@@ -233,20 +220,34 @@ func NewProxyCache(cfg ProxyCacheConfig) *ProxyCache {
 }
 
 // UpdateConfig atomically replaces the cache's active configuration with cfg,
-// normalizing zero-valued CompressLevel, CompressMinLen, and DefaultMaxAge to their
-// defaults. Unlike NewProxyCache, MaxEntrySize, MaxTotalBytes, and MaxEntries are stored as given.
+// applying the same defaults to zero-valued fields as NewProxyCache.
 // Existing entries are left as-is.
 func (pc *ProxyCache) UpdateConfig(cfg ProxyCacheConfig) {
+	cfg = cfg.withDefaults()
+	pc.config.Store(&cfg)
+}
+
+func (cfg ProxyCacheConfig) withDefaults() ProxyCacheConfig {
+	defaults := DefaultProxyCacheConfig()
 	if cfg.CompressLevel < 1 || cfg.CompressLevel > 9 {
-		cfg.CompressLevel = defaultCompressLevel
+		cfg.CompressLevel = defaults.CompressLevel
 	}
 	if cfg.CompressMinLen <= 0 {
-		cfg.CompressMinLen = 512
+		cfg.CompressMinLen = defaults.CompressMinLen
 	}
 	if cfg.DefaultMaxAge <= 0 {
-		cfg.DefaultMaxAge = 5 * time.Minute
+		cfg.DefaultMaxAge = defaults.DefaultMaxAge
 	}
-	pc.config.Store(&cfg)
+	if cfg.MaxEntrySize <= 0 {
+		cfg.MaxEntrySize = defaults.MaxEntrySize
+	}
+	if cfg.MaxTotalBytes <= 0 {
+		cfg.MaxTotalBytes = defaults.MaxTotalBytes
+	}
+	if cfg.MaxEntries == 0 {
+		cfg.MaxEntries = defaults.MaxEntries
+	}
+	return cfg
 }
 
 // Stop signals the cache's background eviction goroutine to exit. Safe to call
@@ -256,30 +257,16 @@ func (pc *ProxyCache) Stop() {
 }
 
 func (pc *ProxyCache) buildKey(method, host, path string) string {
-	host = normalizeCertDomain(host)
+	var stackBuf [proxyCacheKeyStackLen]byte
+	return string(appendProxyCacheKey(stackBuf[:0], method, host, path))
+}
 
-	n := len(method) + 2 + len(host) + len(path)
-	var stackBuf [256]byte
-	var buf []byte
-	if n <= len(stackBuf) {
-		buf = stackBuf[:0]
-	} else {
-		bp := MediumBufPool.Get().(*[]byte)
-		buf = (*bp)[:0]
-		if cap(buf) < n {
-			buf = make([]byte, 0, n)
-		}
-		defer func() {
-			*bp = buf[:0]
-			MediumBufPool.Put(bp)
-		}()
-	}
-	buf = append(buf, method...)
-	buf = append(buf, '|')
-	buf = append(buf, host...)
-	buf = append(buf, '|')
-	buf = append(buf, path...)
-	return string(buf)
+func appendProxyCacheKey(dst []byte, method, host, path string) []byte {
+	dst = append(dst, method...)
+	dst = append(dst, '|')
+	dst = append(dst, normalizeCertDomain(host)...)
+	dst = append(dst, '|')
+	return append(dst, path...)
 }
 
 func proxyCacheHostCanonical(req *Request) bool {
@@ -422,7 +409,33 @@ func splitHeaderDirective(token string) (string, string) {
 	return trimASCIISpace(token), ""
 }
 
-func (pc *ProxyCache) shouldCache(cfg *ProxyCacheConfig, method, path string, statusCode int) (time.Duration, bool) {
+func originFreshness(headers [][2]string) (time.Duration, bool) {
+	lifetime, stated, shared := int64(0), false, false
+	for i := range headers {
+		if !EqualFoldASCII(headers[i][0], "cache-control") {
+			continue
+		}
+		for token := range strings.SplitSeq(headers[i][1], ",") {
+			name, value := splitHeaderDirective(trimASCIISpace(token))
+			isShared := EqualFoldASCII(name, "s-maxage")
+			if !isShared && (shared || !EqualFoldASCII(name, "max-age")) {
+				continue
+			}
+			seconds, err := strconv.ParseInt(strings.Trim(value, `"`), 10, 32)
+			if err != nil {
+				seconds = 0
+			}
+			lifetime, stated, shared = seconds, true, isShared
+		}
+	}
+	return time.Duration(lifetime) * time.Second, stated
+}
+
+func (pc *ProxyCache) shouldCache(cfg *ProxyCacheConfig, method, path string, statusCode int, headers [][2]string) (time.Duration, bool) {
+	defaultTTL := cfg.DefaultMaxAge
+	if allowed, stated := originFreshness(headers); stated {
+		defaultTTL = min(defaultTTL, allowed)
+	}
 	if method != "GET" && method != "HEAD" {
 		return 0, false
 	}
@@ -461,13 +474,13 @@ func (pc *ProxyCache) shouldCache(cfg *ProxyCacheConfig, method, path string, st
 		}
 		ttl := r.MaxAge
 		if ttl <= 0 {
-			ttl = cfg.DefaultMaxAge
+			ttl = defaultTTL
 		}
-		return ttl, true
+		return ttl, ttl > 0
 	}
 
 	if len(cfg.Rules) == 0 {
-		return cfg.DefaultMaxAge, true
+		return defaultTTL, defaultTTL > 0
 	}
 	return 0, false
 }
@@ -488,7 +501,10 @@ func (pc *ProxyCache) GetFP(method, host, path string, reqAllows bool) (*cacheEn
 }
 
 func (pc *ProxyCache) lookupEntry(method, host, path string, reqAllows bool) (*cacheEntry, bool) {
-	key := pc.buildKey(method, host, path)
+	keyBuf := acquirePooledBuf(&connBodyBufPool)
+	keyBuf = appendProxyCacheKey(keyBuf, method, host, path)
+	defer releasePooledBuf(&connBodyBufPool, keyBuf, connBodyBufDefaultCap)
+	key := UnsafeString(keyBuf)
 	entry, ok := pc.entries.Load(key)
 	if !ok {
 		pc.totalMisses.Add(1)
@@ -507,7 +523,7 @@ func (pc *ProxyCache) lookupEntry(method, host, path string, reqAllows bool) (*c
 			pc.totalHits.Add(1)
 			return entry, true
 		}
-		pc.removeEntry(key, entry)
+		pc.removeEntry(strings.Clone(key), entry)
 		pc.totalMisses.Add(1)
 		return nil, false
 	}
@@ -516,7 +532,7 @@ func (pc *ProxyCache) lookupEntry(method, host, path string, reqAllows bool) (*c
 	pc.totalHits.Add(1)
 
 	if entry.maxHits > 0 && entry.hits.Load() >= entry.maxHits {
-		pc.removeEntry(key, entry)
+		pc.removeEntry(strings.Clone(key), entry)
 	}
 
 	return entry, true
@@ -565,7 +581,7 @@ func (pc *ProxyCache) purgedSince(key string, generation uint64) bool {
 
 func (pc *ProxyCache) put(method, host, path string, statusCode int, headers [][2]string, contentType string, body []byte, opts cachePutOptions) {
 	cfg := pc.config.Load()
-	ttl, ok := pc.shouldCache(cfg, method, path, statusCode)
+	ttl, ok := pc.shouldCache(cfg, method, path, statusCode, headers)
 	if !ok {
 		return
 	}

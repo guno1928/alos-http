@@ -101,6 +101,7 @@ type Exchange struct {
 	// is set the H1 protocol writes it verbatim instead of building one from
 	// req, which lets the caller own header filtering and sanitisation.
 	rawRequest []byte
+	rawBody    []byte
 	bc         *backendConn
 	// Per-domain limits carried with the exchange, so the connection it lands
 	// on adopts the settings of the domain that asked for it.

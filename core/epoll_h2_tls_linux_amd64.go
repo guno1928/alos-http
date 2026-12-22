@@ -55,6 +55,7 @@ func (c *epollConn) epollProcessH2FramesTLS(srv *Server) int {
 			}
 			closeConn := c.epollH2Continuation(srv, streamID, frameFlags, payload)
 			c.appBufOff += totalLen
+			st.frameCompleted = st.expectContinuation == 0
 			if closeConn {
 				return epollActionCloseAfterFlush
 			}
@@ -68,6 +69,7 @@ func (c *epollConn) epollProcessH2FramesTLS(srv *Server) int {
 			return epollActionNeedRead
 		}
 		c.appBufOff += totalLen
+		st.frameCompleted = st.expectContinuation == 0
 		if closeConn {
 			return epollActionCloseAfterFlush
 		}

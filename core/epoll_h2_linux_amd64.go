@@ -3,6 +3,7 @@
 package core
 
 import (
+	"net/http"
 	"unsafe"
 
 	"github.com/guno1928/turbo"
@@ -55,6 +56,7 @@ func (c *epollConn) epollProcessH2Frames(srv *Server) int {
 			}
 			closeConn := c.epollH2Continuation(srv, streamID, frameFlags, payload)
 			st.appBufOff += totalLen
+			st.frameCompleted = st.expectContinuation == 0
 			if closeConn {
 				return epollActionCloseAfterFlush
 			}
@@ -66,6 +68,7 @@ func (c *epollConn) epollProcessH2Frames(srv *Server) int {
 			return epollActionNeedRead
 		}
 		st.appBufOff += totalLen
+		st.frameCompleted = st.expectContinuation == 0
 		if closeConn {
 			return epollActionCloseAfterFlush
 		}
@@ -142,6 +145,9 @@ func (c *epollConn) epollH2Frame(srv *Server, frameType, frameFlags byte, stream
 			c.writeBuf = appendH2GoAwayFrame(c.writeBuf, st.lastStreamID, H2ErrProtocol)
 			return true
 		}
+		if st.isIdleStream(streamID) {
+			return c.failH2(H2ErrProtocol)
+		}
 		c.abandonH2Stream(streamID, ErrClientGone)
 		if st.countReset() {
 			c.writeBuf = appendH2GoAwayFrame(c.writeBuf, st.lastStreamID, H2ErrEnhanceYourCalm)
@@ -164,6 +170,9 @@ func (c *epollConn) epollH2Frame(srv *Server, frameType, frameFlags byte, stream
 			c.writeBuf = appendH2GoAwayFrame(c.writeBuf, st.lastStreamID, H2ErrProtocol)
 			return true
 		}
+		if h2PriorityDependsOn(payload, streamID) {
+			return c.resetH2Stream(streamID, H2ErrProtocol)
+		}
 		return false
 	case H2FramePushPromise:
 		c.writeBuf = appendH2GoAwayFrame(c.writeBuf, st.lastStreamID, H2ErrProtocol)
@@ -183,6 +192,10 @@ func (c *epollConn) epollH2Settings(payload []byte) bool {
 		switch id {
 		case H2SettingHeaderTableSize:
 			st.encTable.setPeerLimit(val)
+		case H2SettingEnablePush:
+			if val > 1 {
+				return !c.failH2(H2ErrProtocol)
+			}
 		case H2SettingMaxFrameSize:
 			if val < 16384 || val > uint32(H2MaxFrameSize) {
 				c.writeBuf = appendH2GoAwayFrame(c.writeBuf, st.lastStreamID, H2ErrProtocol)
@@ -237,6 +250,9 @@ func (c *epollConn) epollH2Headers(srv *Server, streamID uint32, frameFlags byte
 			c.writeBuf = appendH2GoAwayFrame(c.writeBuf, st.lastStreamID, H2ErrFrameSize)
 			return true
 		}
+		if h2PriorityDependsOn(payload, streamID) {
+			return c.failH2(H2ErrProtocol)
+		}
 		payload = payload[5:]
 	}
 	if frameFlags&H2FlagEndHeaders == 0 {
@@ -273,13 +289,13 @@ func (c *epollConn) epollH2DecodedHeaders(srv *Server, streamID uint32, headerBl
 		if st.streams[streamID] != nil || c.h2BodyIn[streamID] != nil {
 			return c.epollH2Trailers(srv, streamID, headerBlock, endStream)
 		}
-		if endStream && !c.h2StreamAwaitingResponse(streamID) {
-			return c.discardH2ClosedStreamHeaders(headerBlock)
-		}
+		return c.h2HeadersOnInactiveStream(streamID, headerBlock, endStream)
 	}
-	if streamID%2 == 0 || streamID <= st.highestStreamID {
-		c.writeBuf = appendH2GoAwayFrame(c.writeBuf, st.lastStreamID, H2ErrProtocol)
-		return true
+	if streamID%2 == 0 {
+		return c.failH2(H2ErrProtocol)
+	}
+	if streamID > st.highestStreamID+2 {
+		st.closed.skippedIDs = true
 	}
 	st.highestStreamID = streamID
 	if c.h2GoingAway {
@@ -287,7 +303,7 @@ func (c *epollConn) epollH2DecodedHeaders(srv *Server, streamID uint32, headerBl
 	}
 	st.lastStreamID = streamID
 	h2Fast := srv.h2RootFast.Load()
-	fastRoot := h2Fast != nil && srv.httpRouter.Load() == nil && !st.encTable.pendingUpdate
+	fastRoot := h2Fast != nil && srv.httpRouter.Load() == nil && !st.encTable.pendingUpdate && !srv.logRequests.Load()
 
 	if endStream && fastRoot && matchIndexedH2FastRootHeaderBlock(headerBlock) {
 		if srv.tryAcquireRequestSlot() {
@@ -347,7 +363,7 @@ func (c *epollConn) epollH2DecodedHeaders(srv *Server, streamID uint32, headerBl
 	stream := StreamPool.Get().(*H2Stream)
 	stream.ID = streamID
 	stream.Window.Store(int64(st.initialWindowSize))
-	stream.RecvWindow = int64(srv.h2InitialWindow())
+	stream.RecvWindow = c.worker.h2RecvWindow
 	stream.Method = meta.method
 	stream.Path = meta.path
 	stream.RawPath = meta.rawPath
@@ -373,6 +389,7 @@ func (c *epollConn) epollH2DecodedHeaders(srv *Server, streamID uint32, headerBl
 		return c.epollH2DispatchStream(srv, streamID, stream, false, false)
 	}
 	st.streams[streamID] = stream
+	stream.deadline = deadlineFrom(c.worker.readTO)
 	stream.State.Store(StreamOpen)
 	if meta.protocolSet || c.worker.streamsH2Body(stream) {
 		return c.epollH2Dispatch(srv, streamID, true)
@@ -385,12 +402,12 @@ func (c *epollConn) resetMalformedH2Stream(streamID uint32) bool {
 }
 
 func (c *epollConn) refuseH2Stream(streamID, errCode uint32) bool {
-	c.writeBuf = appendH2RSTStreamFrame(c.writeBuf, streamID, errCode)
+	c.writeH2Reset(streamID, errCode)
 	return c.h2ChargeLimiter(c.h2.countReset())
 }
 
 func (c *epollConn) refuseH2StreamForEndedHandlers(streamID uint32) bool {
-	c.writeBuf = appendH2RSTStreamFrame(c.writeBuf, streamID, H2ErrRefusedStream)
+	c.writeH2Reset(streamID, H2ErrRefusedStream)
 	return c.h2ChargeLimiter(c.h2.countCtrl())
 }
 
@@ -402,11 +419,15 @@ func (c *epollConn) h2ChargeLimiter(tripped bool) bool {
 }
 
 func (c *epollConn) answerH2HeaderListTooLarge(srv *Server, streamID uint32, endStream bool) bool {
-	c.writeBuf = appendH2StatusOnlyResponseIndexed(c.writeBuf, streamID, h2StatusHeaderListTooLarge, srv.config.ServerName, &c.h2.encTable, c.h2.dataFrameLimit())
-	if !endStream {
-		c.writeBuf = appendH2RSTStreamFrame(c.writeBuf, streamID, H2ErrNoError)
-	}
+	c.answerH2WithStatus(srv, streamID, h2StatusHeaderListTooLarge, endStream)
 	return c.h2ChargeLimiter(c.h2.countReset())
+}
+
+func (c *epollConn) answerH2WithStatus(srv *Server, streamID uint32, status int, requestEnded bool) {
+	c.writeBuf = appendH2StatusOnlyResponseIndexed(c.writeBuf, streamID, status, srv.config.ServerName, &c.h2.encTable, c.h2.dataFrameLimit())
+	if !requestEnded {
+		c.writeH2Reset(streamID, H2ErrNoError)
+	}
 }
 
 func (c *epollConn) h2StreamAwaitingResponse(streamID uint32) bool {
@@ -435,6 +456,7 @@ func (c *epollConn) abandonH2Stream(streamID uint32, cause error) {
 	epollReleaseH2Stream(st, streamID)
 	if stream := st.sending[streamID]; stream != nil {
 		st.releaseSending(streamID, stream)
+		c.h2RunHeld(c.worker)
 	}
 	abandoned := st.cancelBusyStream(streamID, cause)
 	if !c.h2CancelStreaming(streamID) && abandoned != nil {
@@ -479,7 +501,7 @@ func (c *epollConn) epollH2Trailers(srv *Server, streamID uint32, headerBlock []
 	trailers, ok := h2TrailerFields(fields)
 	stream := st.streams[streamID]
 	if stream != nil && stream.State.Load() >= StreamHalfClosed {
-		c.writeBuf = appendH2RSTStreamFrame(c.writeBuf, streamID, H2ErrStreamClosed)
+		c.writeH2Reset(streamID, H2ErrStreamClosed)
 		return false
 	}
 	if !endStream || !ok {
@@ -508,7 +530,7 @@ func h2LengthMismatch(declared, received int64) bool {
 
 func (c *epollConn) rejectH2Body(streamID uint32) bool {
 	st := &c.h2
-	c.writeBuf = appendH2RSTStreamFrame(c.writeBuf, streamID, H2ErrProtocol)
+	c.writeH2Reset(streamID, H2ErrProtocol)
 	epollReleaseH2Stream(st, streamID)
 	c.h2AbortBodyIn(streamID)
 	if st.countReset() {
@@ -537,59 +559,49 @@ func (c *epollConn) epollH2Data(srv *Server, streamID uint32, frameFlags byte, p
 	}
 	c.h2CreditConnWindow(uint32(frameConsumed))
 	payload, padOK := h2StripPadding(frameFlags, payload)
+	if !padOK {
+		return c.failH2(H2ErrProtocol)
+	}
 
 	if stream == nil {
 		if in := c.h2BodyIn[streamID]; in != nil {
-			if !padOK {
-				c.writeBuf = appendH2RSTStreamFrame(c.writeBuf, streamID, H2ErrProtocol)
-				c.h2EndBodyIn(in, ErrBodyStreamAborted)
-				return false
-			}
 			return c.h2StreamBodyData(in, frameFlags&H2FlagEndStream != 0, frameConsumed, payload)
 		}
-		return false
+		return c.h2DataOnInactiveStream(streamID)
 	}
 	if stream.State.Load() >= StreamHalfClosed {
-		c.writeBuf = appendH2RSTStreamFrame(c.writeBuf, streamID, H2ErrStreamClosed)
-		return false
-	}
-	if !padOK {
-		c.writeBuf = appendH2RSTStreamFrame(c.writeBuf, streamID, H2ErrProtocol)
+		c.writeH2Reset(streamID, H2ErrStreamClosed)
 		return false
 	}
 	stream.RecvWindow -= consumed
 	if stream.RecvWindow < 0 {
-		c.writeBuf = appendH2RSTStreamFrame(c.writeBuf, streamID, H2ErrFlowControl)
+		c.writeH2Reset(streamID, H2ErrFlowControl)
 		epollReleaseH2Stream(st, streamID)
 		return false
 	}
 
 	if len(payload) > 0 {
 		if !srv.tryReserveConnBodyBytes(&st.bodyReserved, len(payload)) {
-			c.writeBuf = appendH2RSTStreamFrame(c.writeBuf, streamID, H2ErrEnhanceYourCalm)
+			c.writeH2Reset(streamID, H2ErrEnhanceYourCalm)
 			epollReleaseH2Stream(st, streamID)
 			return false
 		}
 		stream.bodyOwner = srv
 		stream.bodyConn = &st.bodyReserved
 		stream.bodyAccounted += int64(len(payload))
-		stream.Body = append(stream.Body, payload...)
+		stream.Body = growPooled(stream.Body, payload)
 		if stream.declaredLen >= 0 && int64(len(stream.Body)) > stream.declaredLen {
 			return c.rejectH2Body(streamID)
 		}
 	}
 	if srv.requestBodyTooLarge(len(stream.Body)) {
-		c.writeBuf = appendH2RSTStreamFrame(c.writeBuf, streamID, H2ErrCancel)
+		c.answerH2WithStatus(srv, streamID, http.StatusRequestEntityTooLarge, frameFlags&H2FlagEndStream != 0)
 		epollReleaseH2Stream(st, streamID)
 		return false
 	}
 
-	consumedWindow := uint32(frameConsumed)
 	if frameFlags&H2FlagEndStream == 0 {
-		if consumedWindow > 0 {
-			c.writeBuf = appendH2WindowUpdateFrame(c.writeBuf, streamID, consumedWindow)
-			stream.RecvWindow += int64(consumedWindow)
-		}
+		c.creditH2BodyWindow(stream)
 		return false
 	}
 	if h2LengthMismatch(stream.declaredLen, int64(len(stream.Body))) {
@@ -597,6 +609,19 @@ func (c *epollConn) epollH2Data(srv *Server, streamID uint32, frameFlags byte, p
 	}
 	stream.State.Store(StreamHalfClosed)
 	return c.epollH2Dispatch(srv, streamID, false)
+}
+
+func (c *epollConn) creditH2BodyWindow(stream *H2Stream) {
+	full := c.worker.h2RecvWindow
+	if stream.RecvWindow > full/2 {
+		return
+	}
+	if rest := stream.declaredLen - int64(len(stream.Body)); stream.declaredLen >= 0 && stream.RecvWindow > rest {
+		return
+	}
+	credit := full - stream.RecvWindow
+	c.writeBuf = appendH2WindowUpdateFrame(c.writeBuf, stream.ID, uint32(credit))
+	stream.RecvWindow += credit
 }
 
 func (c *epollConn) epollH2WindowUpdate(streamID uint32, payload []byte) bool {
@@ -643,8 +668,8 @@ func (c *epollConn) epollH2WindowUpdate(streamID uint32, payload []byte) bool {
 		c.h2WindowOpened(c.worker)
 		return false
 	}
-	if streamID > st.highestStreamID {
-		return false
+	if st.isIdleStream(streamID) {
+		return c.failH2(H2ErrProtocol)
 	}
 	if stream := st.findBusy(streamID); stream != nil && !h2CreditWindow(stream, increment) {
 		return c.resetH2Stream(streamID, H2ErrFlowControl)
@@ -697,7 +722,7 @@ func (c *epollConn) epollH2DispatchStream(srv *Server, streamID uint32, stream *
 	st := &c.h2
 	c.worker.reqs++
 	if srv.logRequests.Load() {
-		srv.logger().Info("request", "proto", "HTTP/2", "stream", stream.ID, "method", stream.Method, "path", stream.Path)
+		srv.logRequest("HTTP/2", stream.Method, stream.Path)
 	}
 
 	stream.req.Headers = nil
@@ -719,6 +744,7 @@ func (c *epollConn) epollH2DispatchStream(srv *Server, streamID uint32, stream *
 	stream.req.RemoteAddr = c.remoteAddr
 	stream.req.IsTLS = c.tls
 	stream.req.peerCerts = c.peerCerts
+	stream.req.ja4 = c.ja4
 	stream.req.TLSVersion = c.tlsVersion
 	stream.req.server = srv
 	stream.req.StreamWriter = nil
@@ -783,11 +809,10 @@ func (c *epollConn) epollH2DispatchStream(srv *Server, streamID uint32, stream *
 	if streamBody {
 		c.startH2BodyStream(w, stream)
 	}
-	if ds == nil && !streamBody && !stream.wsTunnel && w.inlineCandidate() && w.queueH2Inline(stream) {
+	if st.parkedBytes != 0 && w.holdH2(stream) {
 		return false
 	}
-	w.spawned++
-	w.handlers.run(stream.asyncRunner())
+	w.startH2Handler(stream, ds == nil && !streamBody && !stream.wsTunnel && w.inlineCandidate())
 	if w.spawned >= handlerPoolWorkersPerLoop {
 		w.spawned = 0
 		w.yieldToHandlers()
@@ -953,6 +978,16 @@ func (w *epollWorker) runH2Finish(s *H2Stream) {
 }
 
 func (c *epollConn) finishH2Dispatch(w *epollWorker, gen uint32, streamID uint32, stream *H2Stream) {
+	if stream.parkedBytes > 0 || stream.resp.BodyLen() >= h2LargeReply {
+		w.settleReplySize(stream)
+	}
+	c.finishH2Stream(w, gen, streamID, stream)
+	if len(c.h2.held) > 0 {
+		c.h2RunHeld(w)
+	}
+}
+
+func (c *epollConn) finishH2Stream(w *epollWorker, gen uint32, streamID uint32, stream *H2Stream) {
 	c.h2.unlinkBusy(stream)
 	stream.req.finishContext()
 	if c.inFlight > 0 {
@@ -988,6 +1023,9 @@ func (c *epollConn) finishH2Dispatch(w *epollWorker, gen uint32, streamID uint32
 			sw.fail(ErrStreamClosed)
 		}
 		if sw.headerReady {
+			if bodyOpen {
+				c.h2.closed.noteReset(streamID)
+			}
 			c.h2FinishStreamed(w, stream, sw)
 			return
 		}
@@ -1019,6 +1057,7 @@ func (c *epollConn) finishH2Dispatch(w *epollWorker, gen uint32, streamID uint32
 			c.emitH2Reset(w, streamID, H2ErrNoError)
 		}
 	} else {
+		stream.deadline = 0
 		st.sending[streamID] = stream
 		c.expireBodyPause()
 		c.h2SettleParked(w, streamID, stream)
@@ -1027,6 +1066,7 @@ func (c *epollConn) finishH2Dispatch(w *epollWorker, gen uint32, streamID uint32
 }
 
 func (c *epollConn) emitH2Reset(w *epollWorker, streamID, errCode uint32) {
+	c.h2.closed.noteReset(streamID)
 	rst := appendH2RSTStreamFrame(w.h2FinishScratch[:0], streamID, errCode)
 	c.emitH2(rst)
 	w.h2FinishScratch = rst[:0]
@@ -1062,20 +1102,30 @@ func (c *epollConn) h2EmitWindowed(w *epollWorker, stream *H2Stream, streamID ui
 
 func (c *epollConn) h2SettleParked(w *epollWorker, streamID uint32, stream *H2Stream) {
 	st := &c.h2
-	pending := len(stream.resp.transmittedBodyBytes()) - stream.respOff
+	body := stream.resp.transmittedBodyBytes()
+	pending := 0
+	if stream.resp.ownsBodyBuffer(body) {
+		pending = len(body) - stream.respOff
+	}
 	stall := 0
-	if stream.Window.Load() <= 0 || st.connWindow <= 0 {
+	if stream.Window.Load() > 0 && st.connWindow > 0 {
+		stream.deadline = 0
+	} else {
 		stall = pending
+		if stream.deadline == 0 || stream.respOff != stream.stalledOff {
+			stream.deadline = deadlineFrom(w.writeTO)
+			stream.stalledOff = stream.respOff
+		}
 	}
 	st.sendingBytes += int64(stall - stream.stallBytes)
 	stream.stallBytes = stall
-	st.parkedBytes += int64(pending - stream.parkedBytes)
-	stream.parkedBytes = pending
+	stream.park(&w.server.h2Memory.parked, st, pending)
 	windowCapped := stall > 0 && st.sendingBytes > int64(w.maxPendingWrite)
 	if windowCapped || st.parkedBytes > int64(w.maxPendingWrite)*h2ParkedBytesHardFactor {
 		c.emitH2Reset(w, streamID, H2ErrEnhanceYourCalm)
 		st.releaseSending(streamID, stream)
 	}
+	c.h2RunHeld(w)
 }
 
 func (c *epollConn) h2AppendWindowed(dst []byte, stream *H2Stream, streamID uint32, budget int) ([]byte, bool) {
@@ -1205,6 +1255,7 @@ func (c *epollConn) h2ResumeStream(streamID uint32, stream *H2Stream) {
 	w := c.worker
 	if c.h2EmitWindowed(w, stream, streamID) {
 		c.h2.releaseSending(streamID, stream)
+		c.h2RunHeld(w)
 		return
 	}
 	c.h2SettleParked(w, streamID, stream)

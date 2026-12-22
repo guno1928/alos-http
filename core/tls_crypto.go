@@ -4,7 +4,6 @@ package core
 
 import (
 	"crypto"
-	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -75,24 +74,12 @@ var SupportedSuites = [4]CipherSuiteConfig{
 	{
 		ID: 0x1301, KeyLen: 16, IVLen: 12,
 		HashFn: sha256.New, HashLen: 32,
-		MakeAEAD: func(key []byte) (cipher.AEAD, error) {
-			b, err := aes.NewCipher(key)
-			if err != nil {
-				return nil, err
-			}
-			return cipher.NewGCM(b)
-		},
+		MakeAEAD: newAESGCM,
 	},
 	{
 		ID: 0x1302, KeyLen: 32, IVLen: 12,
 		HashFn: sha512.New384, HashLen: 48,
-		MakeAEAD: func(key []byte) (cipher.AEAD, error) {
-			b, err := aes.NewCipher(key)
-			if err != nil {
-				return nil, err
-			}
-			return cipher.NewGCM(b)
-		},
+		MakeAEAD: newAESGCM,
 	},
 	{
 		ID: 0x1303, KeyLen: 32, IVLen: 12,

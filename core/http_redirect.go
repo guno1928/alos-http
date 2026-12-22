@@ -4,6 +4,7 @@ package core
 
 import (
 	"errors"
+	"io"
 	"net"
 	"slices"
 	"sync"
@@ -234,7 +235,11 @@ func nextAcceptRetryDelay(prev time.Duration) time.Duration {
 	return min(prev*2, acceptRetryMaxDelay)
 }
 
-const httpRedirectConnShare = 8
+const (
+	httpRedirectConnShare = 8
+	httpRedirectReadStep  = 2048
+	headerEndLen          = 4
+)
 
 type httpRedirectBudget struct {
 	active atomic.Int64
@@ -296,23 +301,19 @@ func (s *Server) serveHTTPRedirectConn(conn net.Conn, budget *httpRedirectBudget
 }
 
 func (s *Server) handleHTTPRedirect(conn net.Conn) {
-	defer conn.Close()
+	defer closeAfterReadingRest(conn)
 	conn.SetDeadline(timeNow().Add(5 * time.Second))
 
-	bp := SmallBufPool.Get().(*[]byte)
-	buf := (*bp)[:0]
-	defer func() {
-		*bp = buf[:0]
-		SmallBufPool.Put(bp)
-	}()
+	buf := acquirePooledBuf(&connReadBufPool)
+	defer func() { releasePooledBuf(&connReadBufPool, buf, connBufPoolMaxCap) }()
 
-	tmp := make([]byte, 512)
+	maxHeaderBytes := s.limits.Load().MaxHeaderSize
 	for {
-		n, err := conn.Read(tmp)
-		if n > 0 {
-			buf = append(buf, tmp[:n]...)
-		}
-		if containsHeaderEnd(buf) || err != nil || len(buf) > 4096 {
+		buf = slices.Grow(buf, httpRedirectReadStep)
+		seen := max(len(buf)-headerEndLen+1, 0)
+		n, err := conn.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if containsHeaderEnd(buf[seen:]) || err != nil || len(buf) > maxHeaderBytes {
 			break
 		}
 	}
@@ -382,6 +383,16 @@ func (s *Server) handleHTTPRedirect(conn net.Conn) {
 
 	resp := buildRedirectResponse(location)
 	_ = writeFull(conn, resp)
+}
+
+func closeAfterReadingRest(conn net.Conn) {
+	defer conn.Close()
+	half, ok := conn.(interface{ CloseWrite() error })
+	if !ok || half.CloseWrite() != nil {
+		return
+	}
+	_ = conn.SetDeadline(timeNow().Add(epollLingerTimeout))
+	_, _ = io.CopyN(io.Discard, conn, epollLingerMaxBytes)
 }
 
 func (s *Server) proxyHTTPRoute(conn net.Conn, raw []byte, ds *domainState) {

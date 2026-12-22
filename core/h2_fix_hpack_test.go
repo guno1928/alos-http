@@ -201,8 +201,8 @@ func h2FixHuffmanLiteral(name, value string) []byte {
 
 func h2FixHuffmanCacheBytes(d *HpackDecoder) int {
 	n := 0
-	for i := range d.huffmanCache {
-		n += cap(d.huffmanCache[i].heap) + len(d.huffmanCache[i].value)
+	for _, entry := range d.huffmanCache.entries {
+		n += len(entry.encoded) + len(entry.value)
 	}
 	return n
 }

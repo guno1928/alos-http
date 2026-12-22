@@ -5,6 +5,7 @@ package core
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"unsafe"
@@ -547,64 +548,41 @@ type hpackDynEntry struct {
 }
 
 const (
+	hpackDynInlineEntries         = 16
 	hpackHuffmanDecodeCacheSize   = 16
-	hpackHuffmanDecodeInlineMax   = 64
 	hpackHuffmanDecodeCacheMaxRaw = 256
 	hpackHuffmanMaxCodeBits       = 30
 )
 
+type hpackHuffmanDecodeCache struct {
+	hashes  [hpackHuffmanDecodeCacheSize]uint64
+	entries [hpackHuffmanDecodeCacheSize]hpackHuffmanDecodeCacheEntry
+	next    uint8
+}
+
 type hpackHuffmanDecodeCacheEntry struct {
-	used   bool
-	hash   uint64
-	size   uint32
-	value  string
-	heap   []byte
-	inline [hpackHuffmanDecodeInlineMax]byte
+	encoded string
+	value   string
+}
+
+func (c *hpackHuffmanDecodeCache) find(hash uint64, raw []byte) (string, bool) {
+	for i, known := range c.hashes {
+		if known == hash && c.entries[i].encoded == UnsafeString(raw) {
+			return c.entries[i].value, len(raw) > 0
+		}
+	}
+	return "", false
+}
+
+func (c *hpackHuffmanDecodeCache) store(hash uint64, raw []byte, value string) {
+	slot := c.next % hpackHuffmanDecodeCacheSize
+	c.next++
+	c.hashes[slot] = hash
+	c.entries[slot] = hpackHuffmanDecodeCacheEntry{encoded: string(raw), value: value}
 }
 
 func hpackHashBytes(data []byte) uint64 {
 	return xxh3.Hash(data)
-}
-
-func (e *hpackHuffmanDecodeCacheEntry) match(hash uint64, data []byte) bool {
-	if !e.used || e.hash != hash || int(e.size) != len(data) {
-		return false
-	}
-	if len(data) <= len(e.inline) {
-		for i := range data {
-			if e.inline[i] != data[i] {
-				return false
-			}
-		}
-		return true
-	}
-	if len(e.heap) < len(data) {
-		return false
-	}
-	for i := range data {
-		if e.heap[i] != data[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func (e *hpackHuffmanDecodeCacheEntry) store(hash uint64, data []byte, value string) {
-	e.used = true
-	e.hash = hash
-	e.size = uint32(len(data))
-	e.value = value
-	if len(data) <= len(e.inline) {
-		copy(e.inline[:], data)
-		e.heap = nil
-		return
-	}
-	if cap(e.heap) < len(data) {
-		e.heap = make([]byte, len(data))
-	} else {
-		e.heap = e.heap[:len(data)]
-	}
-	copy(e.heap, data)
 }
 
 // HpackDecoder decodes HPACK-encoded HTTP/2 header blocks, maintaining the
@@ -613,15 +591,14 @@ func (e *hpackHuffmanDecodeCacheEntry) store(hash uint64, data []byte, value str
 type HpackDecoder struct {
 	maxTableSize     int
 	protocolMaxSize  int
-	dynInline        [128]hpackDynEntry
+	dynInline        [hpackDynInlineEntries]hpackDynEntry
 	dynRing          []hpackDynEntry
 	dynHead          int
 	dynLen           int
 	dynSize          int
 	dynRefBytes      int
 	dynNameMax       int
-	huffmanCache     [hpackHuffmanDecodeCacheSize]hpackHuffmanDecodeCacheEntry
-	huffmanCacheNext uint8
+	huffmanCache     hpackHuffmanDecodeCache
 	tableGen         uint64
 	memoBlock        []byte
 	memoHeaders      [][2]string
@@ -658,26 +635,22 @@ func (d *HpackDecoder) decodeString(data []byte) (string, int) {
 		return string(raw), n + int(sLen)
 	}
 	hash := hpackHashBytes(raw)
-	for i := range d.huffmanCache {
-		if d.huffmanCache[i].match(hash, raw) {
-			return d.huffmanCache[i].value, n + int(sLen)
-		}
+	if cached, ok := d.huffmanCache.find(hash, raw); ok {
+		return cached, n + int(sLen)
 	}
 	decoded, ok := hpackHuffmanDecode(raw)
 	if !ok {
 		return "", 0
 	}
 	if len(raw) <= hpackHuffmanDecodeCacheMaxRaw {
-		slot := int(d.huffmanCacheNext) % len(d.huffmanCache)
-		d.huffmanCacheNext++
-		d.huffmanCache[slot].store(hash, raw, decoded)
+		d.huffmanCache.store(hash, raw, decoded)
 	}
 	return decoded, n + int(sLen)
 }
 
 func (d *HpackDecoder) dynGet(i int) *hpackDynEntry {
 	if len(d.dynRing) > 0 {
-		return &d.dynRing[(d.dynHead+i)%len(d.dynRing)]
+		return &d.dynRing[(d.dynHead+i)&(len(d.dynRing)-1)]
 	}
 	return &d.dynInline[(d.dynHead+i)%len(d.dynInline)]
 }
@@ -695,14 +668,11 @@ func (d *HpackDecoder) growDynRing() {
 	if maxEntries <= oldCapacity {
 		return
 	}
-	newCapacity := oldCapacity * 2
-	if newCapacity < oldCapacity || newCapacity > maxEntries {
-		newCapacity = maxEntries
-	}
-	next := make([]hpackDynEntry, newCapacity)
+	next := make([]hpackDynEntry, oldCapacity*2)
 	for i := 0; i < d.dynLen; i++ {
 		next[i] = *d.dynGet(i)
 	}
+	clear(d.dynInline[:])
 	d.dynRing = next
 	d.dynHead = 0
 }
@@ -1525,29 +1495,65 @@ func HpackDecodeString(data []byte) (string, int) {
 }
 
 func hpackHuffmanDecodeInto(dst, src []byte) ([]byte, bool) {
-	var bits uint64
-	var nbits uint8
-	for _, b := range src {
-		bits = bits<<8 | uint64(b)
-		nbits += 8
-		for nbits >= 5 {
-			decoded, codeLen := huffmanLookup(bits, nbits)
+	start := len(dst)
+	dst = slices.Grow(dst, len(src)*8/huffmanMinCodeBits+huffmanPairSlack)
+	out := dst[start:cap(dst)]
+	written, next := 0, 0
+	var acc uint64
+	var have uint
+
+	for next+8 <= len(src) {
+		acc |= binary.BigEndian.Uint64(src[next:]) >> have
+		taken := (63 - have) >> 3
+		next += int(taken)
+		have += taken * 8
+		for have >= hpackHuffmanMaxCodeBits {
+			pair := huffmanPairs[acc>>(64-huffmanPairBits)]
+			if pair.bits == 0 {
+				symbol, codeLen := huffmanLookup(acc>>(64-have), uint8(have))
+				if codeLen == 0 {
+					return dst, false
+				}
+				pair = huffmanPair{first: symbol, count: 1, bits: codeLen}
+			}
+			out[written], out[written+1] = pair.first, pair.second
+			written += int(pair.count)
+			acc <<= pair.bits & 63
+			have -= uint(pair.bits)
+		}
+	}
+
+	rest, restBits := uint64(0), uint8(have)
+	if have > 0 {
+		rest = acc >> (64 - have)
+	}
+	for {
+		for restBits >= huffmanMinCodeBits {
+			symbol, codeLen := huffmanLookup(rest, restBits)
 			if codeLen == 0 {
-				if nbits >= hpackHuffmanMaxCodeBits {
+				if restBits >= hpackHuffmanMaxCodeBits {
 					return dst, false
 				}
 				break
 			}
-			dst = append(dst, decoded)
-			nbits -= codeLen
-			bits &= (1 << nbits) - 1
+			out[written] = symbol
+			written++
+			restBits -= codeLen
+			rest &= 1<<restBits - 1
 		}
+		if next == len(src) {
+			break
+		}
+		rest = rest<<8 | uint64(src[next])
+		restBits += 8
+		next++
 	}
-	if nbits > 7 || (nbits > 0 && bits != (uint64(1)<<nbits)-1) {
+	if restBits > 7 || rest != 1<<restBits-1 {
 		return dst, false
 	}
-	return dst, true
+	return dst[:start+written], true
 }
+
 
 func hpackHuffmanDecode(src []byte) (string, bool) {
 	var stackBuf [256]byte
@@ -1562,27 +1568,8 @@ func hpackHuffmanDecode(src []byte) (string, bool) {
 			MediumBufPool.Put(bp)
 		}()
 	}
-	var bits uint64
-	var nbits uint8
-
-	for _, b := range src {
-		bits = bits<<8 | uint64(b)
-		nbits += 8
-		for nbits >= 5 {
-			decoded, codeLen := huffmanLookup(bits, nbits)
-			if codeLen == 0 {
-				if nbits >= hpackHuffmanMaxCodeBits {
-					return "", false
-				}
-				break
-			}
-			dst = append(dst, decoded)
-			nbits -= codeLen
-			bits &= (1 << nbits) - 1
-		}
-	}
-
-	if nbits > 7 || (nbits > 0 && bits != (uint64(1)<<nbits)-1) {
+	dst, ok := hpackHuffmanDecodeInto(dst, src)
+	if !ok {
 		return "", false
 	}
 	return string(dst), true
@@ -1672,6 +1659,34 @@ type huffLongEntry struct {
 var huffPrimary [256]huffPrimEntry
 var huffLong [31][]huffLongEntry
 
+type huffmanPair struct {
+	first, second byte
+	count, bits   uint8
+}
+
+const (
+	huffmanPairBits    = 11
+	huffmanMinCodeBits = 5
+	huffmanPairSlack   = 2
+)
+
+var huffmanPairs [1 << huffmanPairBits]huffmanPair
+
+func buildHuffmanPairs() {
+	for index := range huffmanPairs {
+		first, firstBits := huffmanLookup(uint64(index), huffmanPairBits)
+		if firstBits == 0 {
+			continue
+		}
+		pair := huffmanPair{first: first, count: 1, bits: firstBits}
+		left := huffmanPairBits - firstBits
+		if second, secondBits := huffmanLookup(uint64(index)&(1<<left-1), left); left >= huffmanMinCodeBits && secondBits != 0 {
+			pair = huffmanPair{first: first, second: second, count: 2, bits: firstBits + secondBits}
+		}
+		huffmanPairs[index] = pair
+	}
+}
+
 func buildHuffmanDecodeTable() {
 	for sym := 0; sym < 256; sym++ {
 		entry := huffmanCodes[sym]
@@ -1689,6 +1704,7 @@ func buildHuffmanDecodeTable() {
 			huffLong[entry.bits] = append(huffLong[entry.bits], huffLongEntry{code: entry.code, sym: byte(sym)})
 		}
 	}
+	buildHuffmanPairs()
 }
 
 func huffmanLookup(bits uint64, nbits uint8) (byte, uint8) {

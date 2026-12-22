@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"crypto/rand"
 	"encoding/hex"
+	"maps"
 	"math"
 	"slices"
 	"sync"
@@ -77,6 +78,14 @@ type Session struct {
 	modified bool
 	store    SessionStore
 	maxAge   int
+	borrowed bool
+}
+
+func (s *Session) ownData() {
+	if s.borrowed {
+		s.data = maps.Clone(s.data)
+		s.borrowed = false
+	}
 }
 
 // Get returns the value stored under key and whether it was present.
@@ -106,6 +115,7 @@ func (s *Session) GetString(key string) string {
 // Example: sess.Set("user_id", 42)
 // Example: sess.Set("flash", "saved!")
 func (s *Session) Set(key string, value any) {
+	s.ownData()
 	s.data[key] = value
 	s.modified = true
 }
@@ -115,15 +125,15 @@ func (s *Session) Set(key string, value any) {
 // Example: sess.Delete("flash")
 // Example: sess.Delete("user_id")
 func (s *Session) Delete(key string) {
+	s.ownData()
 	delete(s.data, key)
 	s.modified = true
 }
 
 // Clear removes all keys from the session and marks it modified.
 func (s *Session) Clear() {
-	for k := range s.data {
-		delete(s.data, k)
-	}
+	s.data = make(map[string]any)
+	s.borrowed = false
 	s.modified = true
 }
 
@@ -149,6 +159,7 @@ func (s *Session) Regenerate() bool {
 type sessionEntry struct {
 	data      map[string]any
 	expiresAt int64
+	created   uint64
 	returned  atomic.Bool
 }
 
@@ -178,7 +189,10 @@ type MemorySessionStore struct {
 	entries       *alosmap.TypedMap[string, *sessionEntry]
 	maxEntries    int64
 	evictionBatch int64
+	evictEarlyAt  int64
+	evicting      atomic.Bool
 	tracked       atomic.Int64
+	created       atomic.Uint64
 	evictMu       sync.Mutex
 }
 
@@ -186,6 +200,7 @@ const (
 	memorySessionDefaultMaxEntries    = 100_000
 	memorySessionEvictionBatchDivisor = 8
 	memorySessionNeverExpires         = math.MaxInt64
+	memorySessionBackgroundEviction   = 4096
 )
 
 // NewMemorySessionStore returns an empty in-memory SessionStore.
@@ -197,10 +212,16 @@ func NewMemorySessionStoreWithMaxEntries(maxEntries int) *MemorySessionStore {
 	if maxEntries <= 0 {
 		maxEntries = memorySessionDefaultMaxEntries
 	}
+	batch := max(1, int64(maxEntries)/memorySessionEvictionBatchDivisor)
+	evictEarlyAt := int64(math.MaxInt64)
+	if maxEntries >= memorySessionBackgroundEviction {
+		evictEarlyAt = int64(maxEntries) - batch/2
+	}
 	return &MemorySessionStore{
 		entries:       alosmap.NewTyped[string, *sessionEntry]().Prealloc(256),
 		maxEntries:    int64(maxEntries),
-		evictionBatch: max(1, int64(maxEntries)/memorySessionEvictionBatchDivisor),
+		evictionBatch: batch,
+		evictEarlyAt:  evictEarlyAt,
 	}
 }
 
@@ -212,20 +233,42 @@ func (s *MemorySessionStore) reserveEntry() {
 			continue
 		}
 		if s.tracked.CompareAndSwap(n, n+1) {
+			if n >= s.evictEarlyAt {
+				s.evictInBackground()
+			}
 			return
 		}
 	}
 }
 
-func (s *MemorySessionStore) makeRoom() {
+func (s *MemorySessionStore) evictInBackground() {
+	if !s.evicting.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer recoverBackground()
+		defer s.evicting.Store(false)
+		s.evictDownFrom(s.evictEarlyAt)
+	}()
+}
+
+func (s *MemorySessionStore) makeRoom() { s.evictDownFrom(s.maxEntries) }
+
+func (s *MemorySessionStore) evictDownFrom(threshold int64) {
 	s.evictMu.Lock()
 	defer s.evictMu.Unlock()
-	if s.tracked.Load() < s.maxEntries {
+	if s.tracked.Load() < threshold {
 		return
 	}
 	s.entries.CleanupNow()
+	counted, newest := s.tracked.Load(), s.created.Load()
 	live := s.evictionCandidates()
 	remaining := int64(len(live))
+	for i := range live {
+		if live[i].entry.created > newest {
+			counted++
+		}
+	}
 	if excess := remaining - (s.maxEntries - s.evictionBatch); excess > 0 {
 		slices.SortFunc(live, compareSessionEviction)
 		for _, victim := range live[:excess] {
@@ -234,7 +277,7 @@ func (s *MemorySessionStore) makeRoom() {
 			}
 		}
 	}
-	s.tracked.Store(remaining)
+	s.tracked.Add(remaining - counted)
 }
 
 func (s *MemorySessionStore) evictionCandidates() []sessionEvictionCandidate {
@@ -255,16 +298,17 @@ func sessionExpiresAt(ttl time.Duration) int64 {
 
 // Get returns a copy of the stored session data for id, and whether it was found.
 func (s *MemorySessionStore) Get(id string) (map[string]any, bool) {
+	data, ok := s.borrow(id)
+	return maps.Clone(data), ok
+}
+
+func (s *MemorySessionStore) borrow(id string) (map[string]any, bool) {
 	v, ok := s.entries.Load(id)
 	if !ok {
 		return nil, false
 	}
 	v.markReturned()
-	cp := make(map[string]any, len(v.data))
-	for k, val := range v.data {
-		cp[k] = val
-	}
-	return cp, true
+	return v.data, true
 }
 
 // Save stores a copy of data under id, expiring it after maxAge seconds (no expiry when maxAge <= 0).
@@ -278,10 +322,12 @@ func (s *MemorySessionStore) saveWithTTL(id string, data map[string]any, ttl tim
 		cp[k] = v
 	}
 	entry := &sessionEntry{data: cp, expiresAt: sessionExpiresAt(ttl)}
-	if s.entries.Has(id) {
+	if previous, exists := s.entries.Load(id); exists {
 		entry.returned.Store(true)
+		entry.created = previous.created
 	} else {
 		s.reserveEntry()
+		entry.created = s.created.Add(1)
 	}
 	if ttl > 0 {
 		s.entries.StoreWithTTL(id, entry, ttl)
@@ -337,15 +383,22 @@ func Sessions(cfg SessionConfig) MiddlewareFunc {
 	secure := cfg.Secure
 	httpOnly := cfg.HttpOnly
 	sameSite := cfg.SameSite
+	memory, lends := store.(*MemorySessionStore)
 
 	return func(next HandlerFunc) HandlerFunc {
 		return func(req *Request, resp *Response) {
 			sid := req.Cookie(cookieName)
 			var data map[string]any
+			borrowed := false
 
 			if sid != "" {
 				var ok bool
-				data, ok = store.Get(sid)
+				if lends {
+					data, ok = memory.borrow(sid)
+				} else {
+					data, ok = store.Get(sid)
+				}
+				borrowed = ok && lends
 				if !ok {
 					var idOK bool
 					sid, idOK = generateSessionID()
@@ -371,6 +424,7 @@ func Sessions(cfg SessionConfig) MiddlewareFunc {
 				modified: false,
 				store:    store,
 				maxAge:   maxAge,
+				borrowed: borrowed,
 			}
 
 			req.Set("session", sess)

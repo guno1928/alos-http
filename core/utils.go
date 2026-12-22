@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/guno1928/alosmap"
+	"github.com/guno1928/turbo"
 )
 
 type dnsCacheEntry struct {
@@ -634,19 +635,11 @@ func swarZeroBytes(v uint64) uint64 {
 	return (v - swarOnes) &^ v & swarHigh
 }
 
-var coarseNow atomic.Int64
-
-func init() {
-	coarseNow.Store(time.Now().UnixNano())
-	go func() {
-		ticker := time.NewTicker(time.Millisecond)
-		for range ticker.C {
-			coarseNow.Store(time.Now().UnixNano())
-		}
-	}()
-}
-
 // CoarseNanotime returns a coarse-grained current time in Unix nanoseconds, refreshed by a background ticker roughly once per millisecond.
 func CoarseNanotime() int64 {
-	return coarseNow.Load()
+	return turbo.UnixNano()
+}
+
+func readOnlyBytes(s string) []byte {
+	return unsafe.Slice(unsafe.StringData(s), len(s))
 }

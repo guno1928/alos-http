@@ -410,7 +410,6 @@ type backend struct {
 	TLSSkipVerify bool
 	Healthy       atomic.Bool
 	ActiveConns   atomic.Int64
-	h2Buffered    atomic.Int64
 	trust         *upstreamTrust
 	outlier       outlierState
 	fp            fpBackendTarget
@@ -455,7 +454,7 @@ type ProxyEngine struct {
 	OnResponse ProxyResponseFunc
 	Cache      *ProxyCache
 
-	h2Buffered     atomic.Int64
+	captured       atomic.Int64
 	liveOnError    atomic.Pointer[ProxyErrorFunc]
 	liveOnRequest  atomic.Pointer[ProxyInterceptFunc]
 	liveOnResponse atomic.Pointer[ProxyResponseFunc]

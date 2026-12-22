@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // SendFileOption is a functional option for Response.SendFile that configures
@@ -71,6 +73,51 @@ func sanitizePath(path string) (string, error) {
 		}
 	}
 	return cleaned, nil
+}
+
+func sendFileErrorText(status int) string {
+	switch status {
+	case 404:
+		return "not found"
+	case 403:
+		return "forbidden"
+	}
+	return "internal error"
+}
+
+func openBeneathWorkDir(name string) (*os.File, int, error) {
+	how := unix.OpenHow{Flags: unix.O_RDONLY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH}
+	if fd, err := unix.Openat2(unix.AT_FDCWD, name, &how); err == nil {
+		return os.NewFile(uintptr(fd), name), 0, nil
+	}
+	return openResolvedInWorkDir(name)
+}
+
+func openResolvedInWorkDir(name string) (*os.File, int, error) {
+	resolved, err := filepath.EvalSymlinks(name)
+	if err != nil {
+		return nil, 404, err
+	}
+	absResolved, err := filepath.Abs(resolved)
+	if err != nil {
+		return nil, 403, err
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, 500, err
+	}
+	relPath, err := filepath.Rel(cwd, absResolved)
+	if err != nil {
+		return nil, 403, err
+	}
+	if relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+		return nil, 403, os.ErrPermission
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return nil, 404, err
+	}
+	return f, 0, nil
 }
 
 func sanitizeFilename(name string) string {
@@ -139,36 +186,9 @@ func (r *Response) SendFile(path string, opts ...SendFileOption) error {
 		return err
 	}
 
-	resolved, err := filepath.EvalSymlinks(safe)
+	f, status, err := openBeneathWorkDir(safe)
 	if err != nil {
-		r.Status(404).String("not found")
-		return err
-	}
-
-	absResolved, err := filepath.Abs(resolved)
-	if err != nil {
-		r.Status(403).String("forbidden")
-		return err
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		r.Status(500).String("internal error")
-		return err
-	}
-	relPath, err := filepath.Rel(cwd, absResolved)
-	if err != nil {
-		r.Status(403).String("forbidden")
-		return err
-	}
-	if relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
-		r.Status(403).String("forbidden")
-		return os.ErrPermission
-	}
-	safe = resolved
-
-	f, err := os.Open(safe)
-	if err != nil {
-		r.Status(404).String("not found")
+		r.Status(status).String(sendFileErrorText(status))
 		return err
 	}
 	defer f.Close()

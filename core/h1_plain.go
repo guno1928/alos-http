@@ -86,9 +86,7 @@ func growPlainReadBuffer(buf []byte, minFree, maxRead int) ([]byte, bool) {
 	if newCap < minCap {
 		return nil, false
 	}
-	newBuf := make([]byte, unread, newCap)
-	copy(newBuf, buf)
-	return newBuf, true
+	return append(acquireBuf(newCap), buf[:unread]...), true
 }
 
 var rootPrefix16 = [16]byte{'G', 'E', 'T', ' ', '/', ' ', 'H', 'T', 'T', 'P', '/', '1', '.', '1', '\r', '\n'}

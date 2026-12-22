@@ -104,12 +104,15 @@ func CSRF(cfg CSRFConfig) MiddlewareFunc {
 		return func(req *Request, resp *Response) {
 			token := req.Cookie(cookieName)
 			if token == "" {
-				b := make([]byte, tokenLen)
-				if _, err := rand.Read(b); err != nil {
+				encodedLen := hex.EncodedLen(tokenLen)
+				b := make([]byte, encodedLen+tokenLen)
+				if _, err := rand.Read(b[encodedLen:]); err != nil {
 					resp.Status(500).String("internal error")
 					return
 				}
-				token = hex.EncodeToString(b)
+				hex.Encode(b[:encodedLen], b[encodedLen:])
+				clear(b[encodedLen:])
+				token = UnsafeString(b[:encodedLen])
 				resp.SetCookie(Cookie{
 					Name:     cookieName,
 					Value:    token,

@@ -299,8 +299,8 @@ func (ai *acmeIntegration) domainPointsHere(domain string) bool {
 
 	localIPs := ai.localIPs.Load()
 	if localIPs == nil || len(*localIPs) == 0 {
-		acmePrintf("[ACME] no local IPs detected, cannot verify domain %s", domain)
-		return false
+		acmePrintf("[ACME] WARNING: this machine has no public IPv4 address of its own (NAT, container or cloud network); requesting a certificate for %s without checking its DNS", domain)
+		return true
 	}
 
 	for _, a := range addrs {
@@ -324,7 +324,7 @@ func (ai *acmeIntegration) domainPointsHere(domain string) bool {
 	for _, lip := range *localIPs {
 		localStrs = append(localStrs, lip.String())
 	}
-	acmePrintf("[ACME] %s does not resolve to any local IP (domain: %v, local: %v)", domain, addrs, localStrs)
+	acmePrintf("[ACME] WARNING: %s does not resolve to any local IP (domain: %v, local: %v)", domain, addrs, localStrs)
 	return false
 }
 

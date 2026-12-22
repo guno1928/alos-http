@@ -12,7 +12,10 @@ import (
 	"sync/atomic"
 )
 
-const stdLogCallDepth = 4
+const (
+	stdLogCallDepth = 4
+	logLineKeepCap  = 4096
+)
 
 var (
 	libLogger     atomic.Pointer[slog.Logger]
@@ -39,6 +42,11 @@ func (s *Server) logger() *slog.Logger {
 	return logger()
 }
 
+func (s *Server) logRequest(proto, method, path string) {
+	s.logger().LogAttrs(context.Background(), slog.LevelInfo, "request",
+		slog.String("proto", proto), slog.String("method", method), slog.String("path", path))
+}
+
 func (s *Server) reportPanic(req *Request, recovered any) {
 	defer recoverPanicReporter()
 	stack := debug.Stack()
@@ -62,8 +70,8 @@ func (h stdLogHandler) Enabled(_ context.Context, level slog.Level) bool {
 }
 
 func (h stdLogHandler) Handle(_ context.Context, r slog.Record) error {
-	buf := make([]byte, 0, 128)
-	buf = append(buf, '[')
+	bp := SmallBufPool.Get().(*[]byte)
+	buf := append((*bp)[:0], '[')
 	buf = append(buf, r.Level.String()...)
 	buf = append(buf, "] "...)
 	buf = append(buf, r.Message...)
@@ -72,7 +80,10 @@ func (h stdLogHandler) Handle(_ context.Context, r slog.Record) error {
 		buf = appendLogAttr(buf, h.prefix, a)
 		return true
 	})
-	return log.Output(stdLogCallDepth, string(buf))
+	err := log.Output(stdLogCallDepth, UnsafeString(buf))
+	*bp = buf
+	putBoxedBufCapped(&SmallBufPool, bp, logLineKeepCap)
+	return err
 }
 
 func (h stdLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {

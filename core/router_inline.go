@@ -18,6 +18,7 @@ const (
 	inlineDemoteStalls      = 8
 	inlineDemoteStallWindow = 250 * time.Millisecond
 	inlineDemoteSlowRun     = 100 * time.Millisecond
+	replyBytesDecay         = 8
 )
 
 type inlineRoute struct {
@@ -27,6 +28,12 @@ type inlineRoute struct {
 	fastRuns   atomic.Int64
 	stalls     atomic.Int32
 	stallStart atomic.Int64
+	replyBytes atomic.Int64
+}
+
+func (st *inlineRoute) noteReply(bytes int) {
+	known := st.replyBytes.Load()
+	st.replyBytes.Store(max(int64(bytes), known-known/replyBytesDecay))
 }
 
 func (st *inlineRoute) recordStall(now int64) bool {
@@ -87,6 +94,18 @@ func (r *Router) demotedInline(id uintptr) (*inlineRoute, bool) {
 		return nil, true
 	}
 	return st, true
+}
+
+func (r *Router) knownReplyBytes(id uintptr) int {
+	routes := r.inlineDemoted.Load()
+	if routes == nil || id == 0 {
+		return 0
+	}
+	st, ok := routes.Load(id)
+	if !ok {
+		return 0
+	}
+	return int(st.replyBytes.Load())
 }
 
 func (r *Router) inlineRouteState(id uintptr) *inlineRoute {

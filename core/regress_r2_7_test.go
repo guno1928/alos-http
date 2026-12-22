@@ -22,14 +22,14 @@ const (
 	r2ACMEKeyAuth   = "tok1.LOCALKEYAUTH"
 )
 
-func Test_GCR_r2_7_SlowOriginExhaustsServerWideH2ProxyBudgetForEveryDomain(t *testing.T) {
+func Test_GCR_r2_7_SlowOriginCannotStarveOtherH2Domains(t *testing.T) {
 	release := make(chan struct{})
 	slow := proxyFixShapedOrigin(t, release)
 	t.Cleanup(func() { close(release) })
 	fast := newInloopOrigin(t, func(req *http.Request, conn net.Conn, _ *bufio.Reader) {
 		fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
 	})
-	srv, addr := proxyFixStart(t, Config{}, []DomainConfig{
+	_, addr := proxyFixStart(t, Config{}, []DomainConfig{
 		{Domain: r2SlowDomain, Backends: []BackendConfig{{Addr: slow.addr()}}},
 		{Domain: r2FastDomain, Backends: []BackendConfig{{Addr: fast.addr()}}},
 	}, nil)
@@ -41,14 +41,9 @@ func Test_GCR_r2_7_SlowOriginExhaustsServerWideH2ProxyBudgetForEveryDomain(t *te
 			t.Fatalf("write held request: %v", err)
 		}
 	}
-	slowOriginShare := proxyH2ServerBufferBudget / proxyH2BackendBudgetShare
-	proxyFixEventually(t, "slow origin holds its whole share of the H2 proxy buffer budget", func() bool {
-		return proxyFixH2Buffered(srv) >= slowOriginShare
+	proxyFixEventually(t, "slow origin holds every large reply open", func() bool {
+		return slow.accepted.Load() >= r2HeldH2Conns
 	})
-	if held := proxyFixH2Buffered(srv); held > slowOriginShare {
-		t.Fatalf("one origin reserved %d bytes, above its share %d", held, slowOriginShare)
-	}
-	t.Logf("reserved %d bytes of the server-wide budget %d with %d H2 connections to one slow origin", proxyFixH2Buffered(srv), proxyH2ServerBufferBudget, r2HeldH2Conns)
 
 	victim := proxyFixH2cDial(t, addr)
 	defer victim.Close()
@@ -58,7 +53,7 @@ func Test_GCR_r2_7_SlowOriginExhaustsServerWideH2ProxyBudgetForEveryDomain(t *te
 	got := victim.collect(t, 1)[1]
 	t.Logf("victim request for a 2-byte response from a different, healthy domain: status=%s body=%q", got.status, got.body)
 	if got.status != "200" {
-		t.Errorf("a healthy domain was refused with status %s (%q) because a different domain's slow origin holds the shared H2 buffer budget", got.status, got.body)
+		t.Errorf("a healthy domain was refused with status %s (%q) while a different domain's slow origin held large replies open", got.status, got.body)
 	}
 }
 

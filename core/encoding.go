@@ -62,7 +62,19 @@ type pooledEncoder struct {
 	br  *brrr.Writer
 }
 
-var encoderPools [encodingBrotli + 1][brrr.BestCompression + 1]sync.Pool
+const brotliWindowClasses = brotliMaxWindowBits - brotliMinWindowBits + 1
+
+var (
+	encoderPools       [encodingDeflate + 1][flate.BestCompression + 1]sync.Pool
+	brotliEncoderPools [brotliWindowClasses][brrr.BestCompression + 1]sync.Pool
+)
+
+func encoderPoolFor(enc encodingType, level, bodySize int) *sync.Pool {
+	if enc == encodingBrotli {
+		return &brotliEncoderPools[brotliWindowFor(bodySize)-brotliMinWindowBits][level]
+	}
+	return &encoderPools[enc][level]
+}
 
 func init() {
 	for level := 1; level <= flate.BestCompression; level++ {
@@ -77,12 +89,14 @@ func init() {
 			return e
 		}
 	}
-	for level := range encoderPools[encodingBrotli] {
-		encoderPools[encodingBrotli][level].New = func() any {
-			e := &pooledEncoder{}
-			e.br, _ = brrr.NewWriter(&e.out, level)
-			e.zw = e.br
-			return e
+	for class := range brotliEncoderPools {
+		for level := range brotliEncoderPools[class] {
+			brotliEncoderPools[class][level].New = func() any {
+				e := &pooledEncoder{}
+				e.br, _ = brrr.NewWriterOptions(&e.out, level, brrr.WriterOptions{LGWin: class + brotliMinWindowBits})
+				e.zw = e.br
+				return e
+			}
 		}
 	}
 }
@@ -285,7 +299,7 @@ func compressedCopy(body []byte, enc encodingType, level int) []byte {
 }
 
 func appendCompressed(dst, body []byte, enc encodingType, level int) []byte {
-	pool := &encoderPools[enc][level]
+	pool := encoderPoolFor(enc, level, len(body))
 	e, ok := pool.Get().(*pooledEncoder)
 	if !ok {
 		return dst
@@ -293,6 +307,41 @@ func appendCompressed(dst, body []byte, enc encodingType, level int) []byte {
 	dst = e.appendCompressed(dst, body)
 	pool.Put(e)
 	return dst
+}
+
+var precompressedTypes = [...]string{
+	"video/", "audio/", "font/woff", "application/zip", "application/gzip", "application/x-gzip", "application/zstd",
+	"application/x-7z-compressed", "application/vnd.rar", "application/x-rar-compressed", "application/x-bzip2", "application/x-xz",
+}
+
+var compressibleImages = [...]string{"image/svg", "image/bmp", "image/x-icon", "image/vnd.microsoft.icon"}
+
+func hasAnyPrefixFold(s string, prefixes []string) bool {
+	for _, prefix := range prefixes {
+		if hasPrefixFold(s, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func alreadyCompressedType(contentType string) bool {
+	if hasPrefixFold(contentType, "image/") {
+		return !hasAnyPrefixFold(contentType, compressibleImages[:])
+	}
+	return hasAnyPrefixFold(contentType, precompressedTypes[:])
+}
+
+func responseContentType(resp *Response) string {
+	if resp.ContentType != "" {
+		return resp.ContentType
+	}
+	for i := range resp.Headers {
+		if EqualFoldASCII(resp.Headers[i][0], "content-type") {
+			return resp.Headers[i][1]
+		}
+	}
+	return ""
 }
 
 func varyCoversAcceptEncoding(headers [][2]string) bool {

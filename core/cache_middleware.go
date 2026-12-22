@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/guno1928/alosmap"
 	"github.com/guno1928/turbo"
@@ -18,7 +19,7 @@ import (
 // NewResponseCache. The zero value is valid; each field below falls back to a
 // default when left zero.
 //
-// TTL is how long a cached response stays fresh; 0 defaults to 60s.
+// TTL is how long a cached response stays fresh; 0 defaults to 5s.
 //
 //	Example: TTL: 30 * time.Second.
 //	Example: TTL: 5 * time.Minute.
@@ -34,10 +35,15 @@ import (
 //	Example: IgnoreQuery: true.
 //	Example: IgnoreQuery: false.
 //
-// MaxEntries caps the number of stored responses; 0 defaults to 10000. When the
+// MaxEntries caps the number of stored responses; 0 defaults to 90000. When the
 // cache is full the oldest entries are evicted first.
 //
 //	Example: MaxEntries: 50000.
+//
+// MaxTotalBytes caps the memory used by all stored responses together; 0 defaults
+// to 256 MiB. When it is exceeded the oldest entries are evicted first.
+//
+//	Example: MaxTotalBytes: 64 << 20.
 //
 // MaxBodyBytes is the largest response body that will be cached; 0 defaults to
 // 1 MiB. Larger responses bypass the cache entirely.
@@ -72,6 +78,7 @@ type CacheConfig struct {
 	Methods         []string
 	IgnoreQuery     bool
 	MaxEntries      int
+	MaxTotalBytes   int64
 	MaxBodyBytes    int
 	Gzip            bool
 	GzipMinBytes    int
@@ -94,6 +101,24 @@ type cachedResponse struct {
 	addVary     bool
 	expiresAtNs int64
 	storedAtNs  int64
+	cost        int64
+	removed     atomic.Bool
+}
+
+const (
+	defaultCacheTTL        = 5 * time.Second
+	defaultCacheMaxEntries = 90_000
+	defaultCacheMaxBytes   = 256 << 20
+	cacheEvictHeadroom     = 10
+	cachedResponseOverhead = int64(unsafe.Sizeof(cachedResponse{}) + unsafe.Sizeof(""))
+)
+
+func (ent *cachedResponse) memoryCost(key string) int64 {
+	cost := cachedResponseOverhead + int64(len(key)+len(ent.contentType)+cap(ent.body)+cap(ent.gzipBody)+cap(ent.brotliBody))
+	for i := range ent.headers {
+		cost += cacheFieldOverhead + int64(len(ent.headers[i][0])+len(ent.headers[i][1]))
+	}
+	return cost
 }
 
 // ResponseCache is a concurrent in-memory HTTP response cache. Create one with
@@ -104,6 +129,9 @@ type ResponseCache struct {
 	store    *alosmap.TypedMap[string, *cachedResponse]
 	filling  *alosmap.TypedMap[string, struct{}]
 	builds   atomic.Int64
+	entries  atomic.Int64
+	bytes    atomic.Int64
+	evicting atomic.Bool
 	methods  map[string]struct{}
 	ttlNs    int64
 	stop     chan struct{}
@@ -125,21 +153,24 @@ func Cache(cfg CacheConfig) MiddlewareFunc {
 }
 
 // NewResponseCache builds a ResponseCache from cfg, applying defaults for any
-// zero field (TTL 60s, Methods {"GET"}, MaxEntries 10000, MaxBodyBytes 1 MiB,
-// GzipMinBytes 512, GzipLevel 2, SweepInterval 15s) and starting the background
+// zero field (TTL 5s, Methods {"GET"}, MaxEntries 90000, MaxTotalBytes 256 MiB,
+// MaxBodyBytes 1 MiB, GzipMinBytes 512, GzipLevel 2, SweepInterval 15s) and starting the background
 // sweeper. Call Stop when done to end the sweeper goroutine.
 //
 // Example: rc := NewResponseCache(CacheConfig{})
 // Example: rc := NewResponseCache(CacheConfig{TTL: 10 * time.Second, MaxEntries: 1000})
 func NewResponseCache(cfg CacheConfig) *ResponseCache {
 	if cfg.TTL <= 0 {
-		cfg.TTL = 5 * time.Second
+		cfg.TTL = defaultCacheTTL
 	}
 	if len(cfg.Methods) == 0 {
 		cfg.Methods = []string{"GET"}
 	}
 	if cfg.MaxEntries <= 0 {
-		cfg.MaxEntries = 90000
+		cfg.MaxEntries = defaultCacheMaxEntries
+	}
+	if cfg.MaxTotalBytes <= 0 {
+		cfg.MaxTotalBytes = defaultCacheMaxBytes
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 1 << 20
@@ -182,7 +213,43 @@ func (rc *ResponseCache) Stop() {
 func (rc *ResponseCache) Len() int { return rc.store.Len() }
 
 // Purge removes every cached entry.
-func (rc *ResponseCache) Purge() { rc.store.Clear() }
+func (rc *ResponseCache) Purge() {
+	rc.store.Range(func(key string, ent *cachedResponse) bool {
+		rc.remove(key, ent)
+		return true
+	})
+}
+
+func (rc *ResponseCache) remove(key string, ent *cachedResponse) {
+	if rc.retire(ent) {
+		rc.store.CompareAndDelete(key, ent)
+	}
+}
+
+func (rc *ResponseCache) retire(ent *cachedResponse) bool {
+	if !ent.removed.CompareAndSwap(false, true) {
+		return false
+	}
+	rc.bytes.Add(-ent.cost)
+	rc.entries.Add(-1)
+	return true
+}
+
+func (rc *ResponseCache) full() bool {
+	return rc.entries.Load() >= int64(rc.cfg.MaxEntries) || rc.bytes.Load() >= rc.cfg.MaxTotalBytes
+}
+
+func (rc *ResponseCache) requestEviction() {
+	if !rc.evicting.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer recoverBackground()
+		defer rc.evicting.Store(false)
+		rc.evictExpired()
+		rc.evictOldest()
+	}()
+}
 
 func (rc *ResponseCache) handle(next HandlerFunc, req *Request, resp *Response) {
 	if _, ok := rc.methods[req.Method]; !ok {
@@ -210,7 +277,7 @@ func (rc *ResponseCache) handle(next HandlerFunc, req *Request, resp *Response) 
 			serveCached(resp, ent, ent.negotiate(req))
 			return
 		}
-		rc.store.Delete(key)
+		rc.remove(key, ent)
 	}
 	next(req, resp)
 	ent := rc.captureAndStore(key, req.Method, resp)
@@ -244,11 +311,9 @@ func (rc *ResponseCache) captureAndStore(key, method string, resp *Response) *ca
 	if len(body) > rc.cfg.MaxBodyBytes {
 		return nil
 	}
-	if rc.store.Len() >= rc.cfg.MaxEntries {
-		rc.evictExpired()
-		if rc.store.Len() >= rc.cfg.MaxEntries {
-			return nil
-		}
+	if rc.full() {
+		rc.requestEviction()
+		return nil
 	}
 	ownedKey := strings.Clone(key)
 	compress := (rc.cfg.Gzip || rc.cfg.Brotli) && len(body) >= rc.cfg.GzipMinBytes && compressibleType(resp.ContentType)
@@ -286,7 +351,12 @@ func (rc *ResponseCache) captureAndStore(key, method string, resp *Response) *ca
 		ent.encodings |= offerBrotli
 	}
 	ent.addVary = ent.encodings != 0 && !varyCoversAcceptEncoding(ent.headers)
-	rc.store.Store(ownedKey, ent)
+	ent.cost = ent.memoryCost(ownedKey)
+	rc.bytes.Add(ent.cost)
+	rc.entries.Add(1)
+	if previous, replaced := rc.store.Swap(ownedKey, ent); replaced {
+		rc.retire(previous)
+	}
 	return ent
 }
 
@@ -365,7 +435,9 @@ func (rc *ResponseCache) sweepLoop() {
 			return
 		case <-ticker.C:
 			rc.evictExpired()
-			rc.evictOverflow()
+			if rc.full() {
+				rc.evictOldest()
+			}
 		}
 	}
 }
@@ -374,29 +446,30 @@ func (rc *ResponseCache) evictExpired() {
 	now := turbo.UnixNano()
 	rc.store.Range(func(key string, ent *cachedResponse) bool {
 		if now > ent.expiresAtNs {
-			rc.store.Delete(key)
+			rc.remove(key, ent)
 		}
 		return true
 	})
 }
 
-func (rc *ResponseCache) evictOverflow() {
-	over := rc.store.Len() - rc.cfg.MaxEntries
-	if over <= 0 {
-		return
-	}
+func (rc *ResponseCache) evictOldest() {
+	keepEntries := rc.cfg.MaxEntries - max(rc.cfg.MaxEntries/cacheEvictHeadroom, 1)
+	keepBytes := rc.cfg.MaxTotalBytes - rc.cfg.MaxTotalBytes/cacheEvictHeadroom
 	type aged struct {
 		key string
-		ts  int64
+		ent *cachedResponse
 	}
-	victims := make([]aged, 0, over*2)
+	victims := make([]aged, 0, rc.entries.Load())
 	rc.store.Range(func(key string, ent *cachedResponse) bool {
-		victims = append(victims, aged{key, ent.storedAtNs})
+		victims = append(victims, aged{key, ent})
 		return true
 	})
-	slices.SortFunc(victims, func(a, b aged) int { return cmp.Compare(a.ts, b.ts) })
-	for i := 0; i < over && i < len(victims); i++ {
-		rc.store.Delete(victims[i].key)
+	slices.SortFunc(victims, func(a, b aged) int { return cmp.Compare(a.ent.storedAtNs, b.ent.storedAtNs) })
+	for i, victim := range victims {
+		if len(victims)-i <= keepEntries && rc.bytes.Load() <= keepBytes {
+			return
+		}
+		rc.remove(victim.key, victim.ent)
 	}
 }
 

@@ -108,6 +108,9 @@ func (c *epollConn) epollTLSClientHello(srv *Server) int {
 		return c.failTLS(certMissAlert(c.clientHello.ServerName))
 	}
 	c.tlsCertEntry = certEntry
+	if srv.config.JA4Fingerprint && c.tlsRetry == nil {
+		c.ja4 = c.clientHello.ja4()
+	}
 	if !c.clientHello.SupportsTLS13() {
 		if c.tlsRetry != nil {
 			return c.failTLS(alertIllegalParameter)

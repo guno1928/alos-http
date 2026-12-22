@@ -16,7 +16,7 @@ func (t *plainTransport) feed(c *backendConn, raw []byte) error {
 }
 
 func (t *plainTransport) wrapOut(c *backendConn, plain []byte) error {
-	c.wbuf.write(plain)
+	c.wbuf.queue(plain)
 	return nil
 }
 

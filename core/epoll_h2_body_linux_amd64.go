@@ -10,6 +10,7 @@ type h2BodyIn struct {
 	recvWindow int64
 	received   int64
 	declared   int64
+	deadline   int64
 	tooLarge   bool
 	tunnel     bool
 }
@@ -29,6 +30,7 @@ func (w *epollWorker) streamsH2Body(stream *H2Stream) bool {
 
 func (c *epollConn) startH2BodyStream(w *epollWorker, stream *H2Stream) {
 	in := &h2BodyIn{streamID: stream.ID, recvWindow: stream.RecvWindow, declared: stream.declaredLen, tunnel: stream.wsTunnel}
+	in.renewDeadline(w)
 	gen := c.generation
 	in.reader = newBodyReader(func() {
 		w.postTask(func(w *epollWorker) { c.h2BodyAcked(w, in, gen) })
@@ -42,15 +44,22 @@ func (c *epollConn) startH2BodyStream(w *epollWorker, stream *H2Stream) {
 	stream.req.bodyStream = in.reader
 }
 
+func (in *h2BodyIn) renewDeadline(w *epollWorker) {
+	if !in.tunnel {
+		in.deadline = deadlineFrom(w.readTO)
+	}
+}
+
 func (c *epollConn) h2StreamBodyData(in *h2BodyIn, endStream bool, frameConsumed int, payload []byte) bool {
 	in.recvWindow -= int64(frameConsumed)
 	if in.recvWindow < 0 {
-		c.writeBuf = appendH2RSTStreamFrame(c.writeBuf, in.streamID, H2ErrFlowControl)
+		c.writeH2Reset(in.streamID, H2ErrFlowControl)
 		c.h2EndBodyIn(in, ErrBodyStreamAborted)
 		return false
 	}
 	if !in.tooLarge && len(payload) > 0 {
 		in.received += int64(len(payload))
+		in.renewDeadline(c.worker)
 		if in.declared >= 0 && in.received > in.declared {
 			return c.rejectH2Body(in.streamID)
 		}
@@ -89,6 +98,7 @@ func (c *epollConn) h2BodyAcked(w *epollWorker, in *h2BodyIn, gen uint32) {
 	c.emitH2(frame)
 	w.h2FinishScratch = frame[:0]
 	in.recvWindow += int64(n)
+	in.renewDeadline(w)
 	w.markFlush(c)
 }
 

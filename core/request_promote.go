@@ -131,9 +131,19 @@ func promoteRequestStrings(r *Request) {
 	}
 }
 
-type promoteNamedFields = [7]string
+type promoteNamedFields = [6]string
 
 type promoteCachedFields = [12]string
+
+const (
+	namedFieldsSpan  = unsafe.Offsetof(Request{}.Host) + unsafe.Sizeof("") - unsafe.Offsetof(Request{}.Method)
+	cachedFieldsSpan = unsafe.Offsetof(Request{}.cachedWSVer) + unsafe.Sizeof("") - unsafe.Offsetof(Request{}.cachedCL)
+)
+
+var (
+	_ promoteNamedFields  = [namedFieldsSpan / unsafe.Sizeof("")]string{}
+	_ promoteCachedFields = [cachedFieldsSpan / unsafe.Sizeof("")]string{}
+)
 
 type aliasRebase struct {
 	base uintptr
@@ -198,7 +208,7 @@ func promoteRequestHeadInto(r *Request, block, buf []byte) {
 	}
 	a.promoteAll(r, named[5:6])
 	if !sameStringBytes(r.RemoteAddr, r.ownedRemoteAddr) {
-		a.promoteAll(r, named[6:7])
+		a.promoteAll(r, unsafe.Slice(&r.RemoteAddr, 1))
 	}
 	cached := (*promoteCachedFields)(unsafe.Pointer(&r.cachedCL))
 	for m := r.headerCacheMask; m != 0; m &= m - 1 {

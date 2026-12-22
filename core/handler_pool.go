@@ -4,7 +4,10 @@ package core
 
 import "sync/atomic"
 
-const handlerPoolWorkersPerLoop = 256
+const (
+	handlerPoolWorkersPerLoop = 256
+	handlerPoolTrimShare      = 8
+)
 
 type handlerPool struct {
 	tasks   chan func()
@@ -34,11 +37,23 @@ func (p *handlerPool) serve(task func()) {
 	defer p.workers.Add(-1)
 	for {
 		task()
-		next, ok := <-p.tasks
-		if !ok {
+		if task = <-p.tasks; task == nil {
 			return
 		}
-		task = next
+	}
+}
+
+func (p *handlerPool) trimIdle() {
+	workers := p.workers.Load()
+	if workers == 0 {
+		return
+	}
+	for range workers/handlerPoolTrimShare + 1 {
+		select {
+		case p.tasks <- nil:
+		default:
+			return
+		}
 	}
 }
 

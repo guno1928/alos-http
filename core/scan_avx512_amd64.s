@@ -1,0 +1,338 @@
+//go:build linux && amd64
+
+#include "textflag.h"
+
+DATA scanSpace<>+0(SB)/8, $0x2020202020202020
+GLOBL scanSpace<>(SB), RODATA|NOPTR, $8
+DATA scanTab<>+0(SB)/8, $0x0909090909090909
+GLOBL scanTab<>(SB), RODATA|NOPTR, $8
+DATA scanDelete<>+0(SB)/8, $0x7F7F7F7F7F7F7F7F
+GLOBL scanDelete<>(SB), RODATA|NOPTR, $8
+DATA scanNibble<>+0(SB)/8, $0x0F0F0F0F0F0F0F0F
+GLOBL scanNibble<>(SB), RODATA|NOPTR, $8
+DATA scanReturn<>+0(SB)/8, $0x0D0D0D0D0D0D0D0D
+GLOBL scanReturn<>(SB), RODATA|NOPTR, $8
+DATA scanNewline<>+0(SB)/8, $0x0A0A0A0A0A0A0A0A
+GLOBL scanNewline<>(SB), RODATA|NOPTR, $8
+DATA scanColon<>+0(SB)/8, $0x3A3A3A3A3A3A3A3A
+GLOBL scanColon<>(SB), RODATA|NOPTR, $8
+DATA scanFiller<>+0(SB)/8, $0x6161616161616161
+GLOBL scanFiller<>(SB), RODATA|NOPTR, $8
+DATA scanLetterC<>+0(SB)/8, $0x6363636363636363
+GLOBL scanLetterC<>(SB), RODATA|NOPTR, $8
+DATA scanLetterE<>+0(SB)/8, $0x6565656565656565
+GLOBL scanLetterE<>(SB), RODATA|NOPTR, $8
+DATA scanLetterH<>+0(SB)/8, $0x6868686868686868
+GLOBL scanLetterH<>(SB), RODATA|NOPTR, $8
+DATA scanLetterT<>+0(SB)/8, $0x7474747474747474
+GLOBL scanLetterT<>(SB), RODATA|NOPTR, $8
+
+DATA scanTokenLow<>+0(SB)/8, $0xFCFCFCFCFCF8FCE8
+DATA scanTokenLow<>+8(SB)/8, $0x70F454D054F4F8F8
+GLOBL scanTokenLow<>(SB), RODATA|NOPTR, $16
+DATA scanTokenHigh<>+0(SB)/8, $0x8040201008040201
+DATA scanTokenHigh<>+8(SB)/8, $0x0000000000000000
+GLOBL scanTokenHigh<>(SB), RODATA|NOPTR, $16
+
+#define LOAD_SPECIAL_CLASSES \
+	VPBROADCASTQ scanSpace<>(SB), Z5; \
+	VPBROADCASTQ scanTab<>(SB), Z6; \
+	VPBROADCASTQ scanDelete<>(SB), Z7
+
+#define LOAD_TOKEN_CLASSES \
+	VBROADCASTI32X4 scanTokenLow<>(SB), Z9; \
+	VBROADCASTI32X4 scanTokenHigh<>(SB), Z10; \
+	VPBROADCASTQ    scanNibble<>(SB), Z11
+
+#define FIND_SPECIAL(within, found) \
+	VPCMPUB  $1, Z5, Z0, within, K3; \
+	VPCMPUB  $4, Z6, Z0, K3, K3; \
+	VPCMPEQB Z7, Z0, within, K4; \
+	KORQ     K3, K4, found
+
+#define FIND_TOKENS(found) \
+	VPANDQ   Z11, Z0, Z1; \
+	VPSRLW   $4, Z0, Z2; \
+	VPANDQ   Z11, Z2, Z2; \
+	VPSHUFB  Z1, Z9, Z1; \
+	VPSHUFB  Z2, Z10, Z2; \
+	VPTESTMB Z2, Z1, found
+
+#define LOAD_UP_TO_64(done) \
+	MOVQ      CX, BX; \
+	SUBQ      AX, BX; \
+	JLE       done; \
+	MOVQ      $-1, DX; \
+	BZHIQ     BX, DX, R8; \
+	CMPQ      BX, $64; \
+	CMOVQLT   R8, DX; \
+	KMOVQ     DX, K1; \
+	VMOVDQU8.Z (SI)(AX*1), K1, Z0
+
+TEXT ·maskXORAVX512(SB), NOSPLIT, $0-24
+	MOVQ p+0(FP), SI
+	MOVQ n+8(FP), CX
+	MOVQ mask+16(FP), AX
+	VPBROADCASTQ AX, Z0
+
+loop256:
+	CMPQ CX, $256
+	JB   loop64
+	VPXORQ (SI), Z0, Z1
+	VPXORQ 64(SI), Z0, Z2
+	VPXORQ 128(SI), Z0, Z3
+	VPXORQ 192(SI), Z0, Z4
+	VMOVDQU64 Z1, (SI)
+	VMOVDQU64 Z2, 64(SI)
+	VMOVDQU64 Z3, 128(SI)
+	VMOVDQU64 Z4, 192(SI)
+	ADDQ $256, SI
+	SUBQ $256, CX
+	JMP  loop256
+
+loop64:
+	CMPQ CX, $64
+	JB   tail
+	VPXORQ (SI), Z0, Z1
+	VMOVDQU64 Z1, (SI)
+	ADDQ $64, SI
+	SUBQ $64, CX
+	JMP  loop64
+
+tail:
+	TESTQ CX, CX
+	JZ    done
+	MOVQ  $-1, DX
+	BZHIQ CX, DX, DX
+	KMOVQ DX, K1
+	VMOVDQU8.Z (SI), K1, Z1
+	VPXORQ Z0, Z1, Z1
+	VMOVDQU8 Z1, K1, (SI)
+
+done:
+	VZEROUPPER
+	RET
+
+TEXT ·asciiPrefixAVX512(SB), NOSPLIT, $0-24
+	MOVQ p+0(FP), SI
+	MOVQ n+8(FP), CX
+	XORQ AX, AX
+
+ascii256:
+	MOVQ CX, DX
+	SUBQ AX, DX
+	CMPQ DX, $256
+	JB   ascii64
+	VMOVDQU64 (SI)(AX*1), Z0
+	VPORQ 64(SI)(AX*1), Z0, Z0
+	VPORQ 128(SI)(AX*1), Z0, Z0
+	VPORQ 192(SI)(AX*1), Z0, Z0
+	VPMOVB2M Z0, K2
+	KORTESTQ K2, K2
+	JNZ  ascii64
+	ADDQ $256, AX
+	JMP  ascii256
+
+ascii64:
+	LOAD_UP_TO_64(asciiAll)
+	VPMOVB2M Z0, K2
+	KORTESTQ K2, K2
+	JNZ  asciiStop
+	ADDQ $64, AX
+	JMP  ascii64
+
+asciiAll:
+	MOVQ CX, AX
+
+asciiStop:
+	VZEROUPPER
+	MOVQ AX, ret+16(FP)
+	RET
+
+TEXT ·firstH1SpecialAVX512(SB), NOSPLIT, $0-24
+	MOVQ p+0(FP), SI
+	MOVQ n+8(FP), CX
+	XORQ AX, AX
+	LOAD_SPECIAL_CLASSES
+
+special64:
+	LOAD_UP_TO_64(specialNone)
+	FIND_SPECIAL(K1, K2)
+	KMOVQ K2, BX
+	TESTQ BX, BX
+	JNZ   specialFound
+	ADDQ  $64, AX
+	JMP   special64
+
+specialFound:
+	TZCNTQ BX, BX
+	ADDQ   BX, AX
+	VZEROUPPER
+	MOVQ   AX, ret+16(FP)
+	RET
+
+specialNone:
+	VZEROUPPER
+	MOVQ $-1, ret+16(FP)
+	RET
+
+TEXT ·h1HeaderLineAVX512(SB), NOSPLIT, $0-32
+	MOVQ p+0(FP), SI
+	MOVQ n+8(FP), CX
+	XORQ AX, AX
+	MOVQ $-1, R10
+	LOAD_SPECIAL_CLASSES
+	LOAD_TOKEN_CLASSES
+
+line64:
+	LOAD_UP_TO_64(lineNone)
+	TESTQ R10, R10
+	JNS   lineSpecial
+	FIND_TOKENS(K5)
+	KANDNQ K1, K5, K5
+	KMOVQ  K5, BX
+	TESTQ  BX, BX
+	JZ     lineSpecial
+	TZCNTQ BX, BX
+	LEAQ   (AX)(BX*1), R10
+
+lineSpecial:
+	FIND_SPECIAL(K1, K2)
+	KMOVQ K2, BX
+	TESTQ BX, BX
+	JNZ   lineFound
+	ADDQ  $64, AX
+	JMP   line64
+
+lineFound:
+	TZCNTQ BX, BX
+	ADDQ   BX, AX
+	VZEROUPPER
+	MOVQ   AX, special+16(FP)
+	MOVQ   R10, nameEnd+24(FP)
+	RET
+
+lineNone:
+	VZEROUPPER
+	MOVQ $-1, special+16(FP)
+	MOVQ R10, nameEnd+24(FP)
+	RET
+
+TEXT ·h1BlockIndexAVX512(SB), NOSPLIT, $8-25
+	MOVQ p+0(FP), SI
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	XORQ AX, AX
+	XORQ R9, R9
+	MOVQ $1, R10
+	XORQ R11, R11
+	XORQ R12, R12
+	MOVQ $-1, BX
+	MOVQ BX, valid-8(SP)
+	LOAD_SPECIAL_CLASSES
+	LOAD_TOKEN_CLASSES
+	VPBROADCASTQ scanReturn<>(SB), Z12
+	VPBROADCASTQ scanNewline<>(SB), Z13
+	VPBROADCASTQ scanColon<>(SB), Z14
+	VPBROADCASTQ scanLetterC<>(SB), Z16
+	VPBROADCASTQ scanLetterE<>(SB), Z17
+	VPBROADCASTQ scanLetterH<>(SB), Z18
+	VPBROADCASTQ scanLetterT<>(SB), Z19
+
+chunk:
+	MOVQ CX, BX
+	SUBQ AX, BX
+	JLE  indexed
+	CMPQ BX, $64
+	JL   lastChunk
+	VMOVDQU64 (SI)(AX*1), Z0
+	ADDQ $64, AX
+	JMP  classify
+
+lastChunk:
+	MOVQ  $-1, DX
+	BZHIQ BX, DX, DX
+	MOVQ  DX, valid-8(SP)
+	KMOVQ DX, K1
+	VPBROADCASTQ scanFiller<>(SB), Z0
+	VMOVDQU8 (SI)(AX*1), K1, Z0
+	MOVQ  CX, AX
+
+classify:
+	VPCMPEQB Z12, Z0, K1
+	VPCMPEQB Z13, Z0, K2
+	VPCMPUB  $1, Z5, Z0, K3
+	VPCMPUB  $4, Z6, Z0, K3, K3
+	KORQ     K1, K2, K4
+	KANDNQ   K3, K4, K3
+	VPCMPEQB Z7, Z0, K4
+	KORTESTQ K3, K4
+	JNZ      rejected
+	KMOVQ    K1, DX
+	KMOVQ    K2, R13
+	FIND_TOKENS(K5)
+	KMOVQ    K5, R14
+	VPCMPEQB Z14, Z0, K1
+	KMOVQ    K1, R15
+	VPORQ    Z5, Z0, Z2
+	VPCMPEQB Z16, Z2, K1
+	VPCMPEQB Z17, Z2, K2
+	VPCMPEQB Z18, Z2, K3
+	VPCMPEQB Z19, Z2, K4
+	KORQ     K1, K2, K1
+	KORQ     K3, K4, K3
+	KORQ     K1, K3, K1
+	KMOVQ    K1, R8
+
+	MOVQ DX, BX
+	SHLQ $1, BX
+	ORQ  R9, BX
+	XORQ R13, BX
+	ORQ  BX, R12
+	MOVQ DX, R9
+	SHRQ $63, R9
+
+	MOVQ R13, BX
+	SHLQ $1, BX
+	ORQ  R10, BX
+	ANDQ valid-8(SP), BX
+	MOVQ R13, R10
+	SHRQ $63, R10
+	MOVQ BX, (DI)
+	ANDQ BX, R8
+	MOVQ R8, 256(DI)
+
+	MOVQ R14, R13
+	NOTQ R13
+	ANDQ BX, R13
+	ORQ  R13, R12
+
+	ANDQ    R14, BX
+	BTQ     $0, R11
+	ADCQ    R14, BX
+	SETCS   R11B
+	MOVBQZX R11B, R11
+	MOVQ    R14, R13
+	NOTQ    R13
+	ANDQ    R13, BX
+	MOVQ    BX, 128(DI)
+	ADDQ    $8, DI
+
+	MOVQ R15, R13
+	NOTQ R13
+	ANDQ BX, R13
+	ORQ  R13, R12
+	JMP  chunk
+
+indexed:
+	VZEROUPPER
+	ORQ   R9, R12
+	ORQ   R11, R12
+	TESTQ R12, R12
+	SETEQ ret+24(FP)
+	RET
+
+rejected:
+	VZEROUPPER
+	MOVB $0, ret+24(FP)
+	RET

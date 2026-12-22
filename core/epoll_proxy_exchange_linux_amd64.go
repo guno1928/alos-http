@@ -16,6 +16,7 @@ const (
 	// Responses at or below this size are collected before anything reaches the
 	// client, which keeps a retry possible and lets the cache store a body.
 	proxyBufferedResponseLimit = 64 << 10
+	proxyJoinedBodyMax         = 16 << 10
 	// Above this much unsent data the backend read side is disarmed until the
 	// client drains, so a slow reader cannot pull an unbounded body into memory.
 	proxyStreamHighWater = 256 << 10
@@ -55,10 +56,11 @@ type proxyExchange struct {
 	h2Stream   *H2Stream
 	h2StreamID uint32
 
-	// mayCache means a store is possible for this request, so a response that
-	// fits the cache is buffered rather than relayed.
+	// mayCache means a store is possible for this request, so a relayed response
+	// that fits the cache is also captured.
 	mayCache   bool
 	reqCacheOK bool
+	capture    *proxyCapture
 
 	keepClient    bool
 	headersOut    bool
@@ -67,12 +69,8 @@ type proxyExchange struct {
 	starting      bool
 	reqRaw        []byte
 
-	h2Body       []byte
-	h2Reserved   int64
-	h2ReservedOn *backend
-	h2Expected   int64
-	refusal      proxyRefusal
-	h2Streamed   bool
+	h2Relay *epollH2StreamWriter
+	refusal proxyRefusal
 
 	admission proxyAdmission
 
@@ -93,12 +91,10 @@ func (w *epollWorker) pxGet() *proxyExchange {
 		req := px.req
 		reqRaw := px.reqRaw[:0]
 		tried := px.tried[:0]
-		h2Body := px.h2Body[:0]
 		*px = proxyExchange{}
 		px.req = req
 		px.reqRaw = reqRaw
 		px.tried = tried
-		px.h2Body = h2Body
 		return px
 	}
 	px = &proxyExchange{}
@@ -107,21 +103,19 @@ func (w *epollWorker) pxGet() *proxyExchange {
 }
 
 func (w *epollWorker) pxPut(px *proxyExchange) {
-	px.discardH2Buffer()
+	px.dropCapture()
+	if px.h2Stream != nil {
+		px.h2Stream.proxied = nil
+	}
 	px.admission.release(w.server)
 	req := px.req
 	*req = fpRequest{}
 	reqRaw := px.reqRaw[:0]
 	tried := px.tried[:0]
-	h2Body := px.h2Body[:0]
-	if cap(h2Body) > proxyH2BodyKeep {
-		h2Body = nil
-	}
 	*px = proxyExchange{}
 	px.req = req
 	px.reqRaw = reqRaw
 	px.tried = tried
-	px.h2Body = h2Body
 	px.next = w.pxFree
 	w.pxFree = px
 }
@@ -129,11 +123,20 @@ func (w *epollWorker) pxPut(px *proxyExchange) {
 // clientAppend adds response bytes to the client's write buffer, encrypting
 // them first when the connection is TLS-terminated.
 func (w *epollWorker) clientAppend(c *epollConn, plain []byte) {
+	c.dropSentOutput(len(plain))
 	if c.tls {
 		c.writeBuf = c.sealTLSAppData(c.writeBuf, plain)
 		return
 	}
-	c.writeBuf = append(c.writeBuf, plain...)
+	c.writeBuf = growPooled(c.writeBuf, plain)
+}
+
+func (c *epollConn) dropSentOutput(incoming int) {
+	if c.writeSent == 0 || len(c.writeBuf)+incoming <= cap(c.writeBuf) {
+		return
+	}
+	c.writeBuf = c.writeBuf[:copy(c.writeBuf, c.writeBuf[c.writeSent:])]
+	c.writeSent = 0
 }
 
 // writeClientResponse emits a complete response. A plaintext connection is
@@ -484,7 +487,7 @@ func (w *epollWorker) proxyStartBackend(px *proxyExchange) (proxyRefusal, error)
 	px.tried[idx] = true
 	b := ds.backends[idx]
 	px.b = b
-	px.discardH2Buffer()
+	px.refusal = proxyRefusal{}
 
 	req := px.request()
 	hostHdr := ds.config.HostHeader
@@ -526,7 +529,13 @@ func (w *epollWorker) proxyStartBackend(px *proxyExchange) (proxyRefusal, error)
 			hostHdr = authority
 		}
 	}
-	px.reqRaw = appendProxyRequest(px.reqRaw[:0], req, hostHdr)
+	px.reqRaw = appendProxyRequestHead(px.reqRaw[:0], req, hostHdr)
+	px.Exchange.rawBody = nil
+	if len(req.Body) > proxyJoinedBodyMax {
+		px.Exchange.rawBody = req.Body
+	} else {
+		px.reqRaw = append(px.reqRaw, req.Body...)
+	}
 	px.Exchange.wroteRequest = false
 	px.Exchange.replayable = proxyRequestReplayable(req.Method, req.Headers, ds.config.TrustIdempotencyKey)
 

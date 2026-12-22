@@ -25,7 +25,7 @@ const (
 )
 
 func idleBodiesWorker() (*epollWorker, *epollConn) {
-	w := &epollWorker{idleTO: int64(limitDefaultIdleTimeout), readTO: int64(limitDefaultIdleTimeout)}
+	w := &epollWorker{idleTO: int64(limitDefaultIdleTimeout), readTO: int64(limitDefaultIdleTimeout), handlers: newHandlerPool(1)}
 	c := &epollConn{fd: idleBodiesTestFD, worker: w}
 	w.conns = make([]*epollConn, idleBodiesTestFD+1)
 	w.conns[idleBodiesTestFD] = c

@@ -172,6 +172,10 @@ type WSUpgradeOptions struct {
 	MaxMessageSize   int64
 }
 
+// WSEventHandler receives the events of a connection served by the event loop.
+//
+// The msg slice passed to OnMessage is only valid until OnMessage returns, because
+// its memory is reused for later messages. Copy it to keep it longer.
 type WSEventHandler struct {
 	OnMessage func(ws *WSConn, opcode byte, msg []byte)
 	OnClose   func(ws *WSConn, code uint16)
@@ -559,7 +563,7 @@ func (ws *WSConn) ReadMessageInto(dst []byte) (byte, []byte, error) {
 		}
 
 		if fin {
-			msg, err := ws.completeMessage(msgOpcode, msgCompressed, assembled)
+			msg, err := ws.completeMessage(msgOpcode, msgCompressed, assembled, nil)
 			if err != nil {
 				return 0, nil, err
 			}
@@ -649,9 +653,9 @@ func (ws *WSConn) handlePing(payload []byte) error {
 	return nil
 }
 
-func (ws *WSConn) completeMessage(opcode byte, compressed bool, assembled []byte) ([]byte, error) {
+func (ws *WSConn) completeMessage(opcode byte, compressed bool, assembled, inflateInto []byte) ([]byte, error) {
 	if compressed {
-		inflated, status := wsInflate(assembled, ws.maxMessageSize())
+		inflated, status := wsInflateInto(inflateInto, assembled, ws.maxMessageSize())
 		switch status {
 		case wsStatusMessageTooBig:
 			ws.closeWithStatus(status)

@@ -55,6 +55,16 @@ func x25519Ladder(dst, priv *[x25519KeyLen]byte, u []byte) {
 	k[0] &= 248
 	k[31] &= 127
 	k[31] |= 64
+	if hasADX {
+		x25519SIMD(dst, &k, u)
+		clear(k[:])
+		return
+	}
+	x25519LadderGeneric(dst, &k, u)
+	clear(k[:])
+}
+
+func x25519LadderGeneric(dst, k *[x25519KeyLen]byte, u []byte) {
 	var x1, x2, z2, x3, z3, a, aa, b, bb, e, c, d, da, cb field.Element
 	x1.SetBytes(u)
 	x2.One()
@@ -91,7 +101,6 @@ func x25519Ladder(dst, priv *[x25519KeyLen]byte, u []byte) {
 	z2.Invert(&z2)
 	x2.Multiply(&x2, &z2)
 	copy(dst[:], x2.Bytes())
-	clear(k[:])
 }
 
 func (kp *x25519Keypair) zero() {
@@ -113,13 +122,6 @@ func newX25519KeyPool(size int) *x25519KeyPool {
 	p := &x25519KeyPool{
 		ch:   make(chan x25519Keypair, size),
 		stop: make(chan struct{}),
-	}
-	for len(p.ch) < cap(p.ch) {
-		kp, err := generateX25519Keypair()
-		if err != nil {
-			break
-		}
-		p.ch <- kp
 	}
 	workers := runtime.GOMAXPROCS(0) * 2
 	if workers < 1 {

@@ -17,6 +17,8 @@ func indexCRLF2AVX2(p *byte, n int) int
 
 var hasAVX2 = cpu.X86.HasAVX2
 
+var hasAVX512 = cpu.X86.HasAVX512F && cpu.X86.HasAVX512BW && cpu.X86.HasAVX512DQ && cpu.X86.HasAVX512VL && cpu.X86.HasBMI2
+
 func indexCRLF2(b []byte) int {
 	if len(b) < 2 {
 		return -1

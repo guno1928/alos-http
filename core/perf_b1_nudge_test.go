@@ -132,8 +132,14 @@ func TestB1MidSizeBuffersPoolStronglyWithinBudget(t *testing.T) {
 	if p.strongBytes != 0 || len(p.strong[class]) != 0 {
 		t.Fatalf("strong stash not drained: %d bytes", p.strongBytes)
 	}
-	if big := p.put(make([]byte, 0, largeBufClassSize(largeBufClassAtLeast(1<<20)))); !big || p.strongBytes != 0 {
-		t.Fatal("buffers above the strong cap must stay weakly pooled")
+	big := largeBufClassSize(largeBufClassAtLeast(1 << 20))
+	for range 2*largeBufStrongBudget/big + 1 {
+		if !p.put(make([]byte, 0, big)) {
+			t.Fatal("class-sized buffer refused")
+		}
+	}
+	if p.strongBytes > largeBufStrongBudget || p.strongBytes <= largeBufStrongBudget-big {
+		t.Fatalf("large buffers hold %d strong bytes, want them to fill but not exceed the %d byte budget", p.strongBytes, largeBufStrongBudget)
 	}
 }
 

@@ -43,6 +43,7 @@ func b3ReferenceRequestReset(r *Request) {
 	r.IsTLS = false
 	r.TLSVersion = 0
 	r.peerCerts = nil
+	r.ja4 = ""
 	r.peerAddr = ""
 	for i := 0; i < r.ParamCount && i < len(r.Params); i++ {
 		r.Params[i] = Param{}
@@ -177,7 +178,10 @@ func b3ReferenceH2StreamReset(s *H2Stream) {
 	s.respOff = 0
 	s.respHeadersSent = false
 	s.stallBytes = 0
-	s.parkedBytes = 0
+	s.stalledOff = 0
+	s.handlerID = 0
+	s.unpark()
+	s.deadline = 0
 	s.dispatchGen = 0
 	s.wsTunnel = false
 	s.abandoned = false

@@ -222,6 +222,25 @@ func appendPooled(dst, src []byte) []byte {
 	return append(append(largeBufs.get(need), dst...), src...)
 }
 
+func acquireBuf(n int) []byte {
+	if n < bodyPoolMinCap {
+		return make([]byte, 0, n)
+	}
+	return largeBufs.get(n)
+}
+
+const pooledGrowFactor = 2
+
+func growPooled(dst, src []byte) []byte {
+	need := len(dst) + len(src)
+	if need <= cap(dst) || need < bodyPoolMinCap {
+		return append(dst, src...)
+	}
+	grown := append(largeBufs.get(max(need, pooledGrowFactor*cap(dst))), dst...)
+	recycleBodyBuf(dst)
+	return append(grown, src...)
+}
+
 func recycleBodyBuf(buf []byte) []byte {
 	if cap(buf) <= bufferShrinkThreshold {
 		return buf[:0]
@@ -274,14 +293,15 @@ type weakLargeBuf struct {
 }
 
 const (
-	largeBufStrongMaxCap = 128 << 10
-	largeBufStrongBudget = 4 << 20
+	largeBufStrongBudget = 32 << 20
+	largeBufStrongFloor  = 4 << 20
 )
 
 type largeBufPool struct {
 	mu          sync.Mutex
 	maxPerClass int
 	strongBytes int
+	strongLow   int
 	getBytes    atomic.Uint64
 	strong      [largeBufClassCount][][]byte
 	classes     [largeBufClassCount][]weakLargeBuf
@@ -341,6 +361,7 @@ func (p *largeBufPool) get(n int) []byte {
 		held[len(held)-1] = nil
 		p.strong[class] = held[:len(held)-1]
 		p.strongBytes -= cap(b)
+		p.strongLow = min(p.strongLow, p.strongBytes)
 		p.mu.Unlock()
 		return b[:0]
 	}
@@ -353,16 +374,14 @@ func (p *largeBufPool) put(b []byte) bool {
 	if class < 0 || cap(b) != largeBufClassSize(class) {
 		return false
 	}
-	if cap(b) <= largeBufStrongMaxCap {
-		p.mu.Lock()
-		if p.strongBytes+cap(b) <= largeBufStrongBudget {
-			p.strong[class] = append(p.strong[class], b[:0])
-			p.strongBytes += cap(b)
-			p.mu.Unlock()
-			return true
-		}
+	p.mu.Lock()
+	if p.strongBytes+cap(b) <= largeBufStrongBudget {
+		p.strong[class] = append(p.strong[class], b[:0])
+		p.strongBytes += cap(b)
 		p.mu.Unlock()
+		return true
 	}
+	p.mu.Unlock()
 	entry := weakLargeBuf{data: weak.Make(unsafe.SliceData(b)), size: cap(b)}
 	p.mu.Lock()
 	if len(p.classes[class]) >= p.maxPerClass {
@@ -373,6 +392,24 @@ func (p *largeBufPool) put(b []byte) bool {
 	}
 	p.mu.Unlock()
 	return true
+}
+
+func (p *largeBufPool) trimUnused() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	unused := min(p.strongLow, p.strongBytes-largeBufStrongFloor)
+	for class := largeBufClassCount - 1; class >= 0 && unused > 0; class-- {
+		held := p.strong[class]
+		for len(held) > 0 && unused > 0 {
+			last := len(held) - 1
+			unused -= cap(held[last])
+			p.strongBytes -= cap(held[last])
+			held[last] = nil
+			held = held[:last]
+		}
+		p.strong[class] = held
+	}
+	p.strongLow = p.strongBytes
 }
 
 func dropCollectedLargeBufs(list []weakLargeBuf) []weakLargeBuf {
@@ -398,7 +435,11 @@ func acquireEpollReadBuf() []byte {
 }
 
 func releaseEpollReadBuf(b []byte) {
-	if cap(b) == 0 || cap(b) > epollReadBufPoolMaxCap {
+	if cap(b) > epollReadBufPoolMaxCap {
+		largeBufs.put(b)
+		return
+	}
+	if cap(b) == 0 {
 		return
 	}
 	bp := bufBoxPool.Get().(*[]byte)

@@ -5,6 +5,7 @@ package core
 import (
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -129,6 +130,10 @@ func RateLimitMiddleware(cfg RateLimitMiddlewareConfig) MiddlewareFunc {
 	entries := alosmap.NewTypedSized[string, *rateLimitMWEntry](1024, 0).Prealloc(256)
 	var tracked atomic.Int64
 	track := func(key string) (*rateLimitMWEntry, bool) {
+		if entry, known := entries.Load(key); known {
+			return entry, true
+		}
+		key = strings.Clone(key)
 		entry, loaded := entries.LoadOrStore(key, &rateLimitMWEntry{})
 		if loaded || tracked.Add(1) <= rateLimitMWMaxEntries {
 			return entry, true

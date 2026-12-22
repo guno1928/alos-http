@@ -15,6 +15,10 @@ const (
 	inlineWatchTick      = time.Millisecond
 	inlineWatchIdleTicks = 100
 	inlineBatchBudget    = 2 * time.Millisecond
+	inlineYieldEvery     = time.Millisecond
+	inlineTailOverrun    = inlineBatchBudget / 4
+	costSmoothing        = 4
+	costSampleEvery      = 64
 	inlineHandedOff      = ^uint64(0)
 	inlineCarryMax       = 1 << 16
 	inlineSpillTailMax   = handlerPoolWorkersPerLoop
@@ -165,6 +169,7 @@ func (w *epollWorker) handOff(seq uint64, structural bool) {
 		w.server.Router.demoteInline(w.inlineRoute, structural)
 	}
 	inlineHandoffs.Add(1)
+	w.handlerCost, w.costSampleAt, w.costSampleIn = int64(inlineWatchTick), 0, 0
 	w.resumed = true
 	go w.runSuccessor()
 }
@@ -238,25 +243,51 @@ func (w *epollWorker) queueH2Inline(s *H2Stream) bool {
 	handler, route, inline := w.pickInline(&s.req)
 	s.handler = handler
 	s.route = route
+	s.handlerID = handlerIdentity(handler)
 	if !inline {
 		return false
 	}
-	w.inlineQ = append(w.inlineQ, inlineTask{stream: s, route: handlerIdentity(handler)})
+	w.inlineQ = append(w.inlineQ, inlineTask{stream: s, route: s.handlerID})
 	return true
-}
-
-func (w *epollWorker) startInlineSpillWindow() {
-	w.inlineSpillAt = turbo.Now() + int64(inlineBatchBudget)
 }
 
 func (w *epollWorker) startInlineBudget() {
 	w.inlineDeadline = turbo.Now() + int64(inlineBatchBudget)
+	w.inlineSpillAt = w.inlineDeadline
 	w.inlineCarried = false
 }
 
+func (w *epollWorker) tailFinishesSoon(tail int) bool {
+	return w.handlerCost*int64(tail) <= int64(inlineTailOverrun)
+}
+
+func (w *epollWorker) startCostSample() {
+	if w.costSampleIn > 0 {
+		w.costSampleIn--
+		return
+	}
+	w.costSampleAt = MonotonicNanotime()
+}
+
+func (w *epollWorker) endCostSample() {
+	elapsed := MonotonicNanotime() - w.costSampleAt
+	w.costSampleAt = 0
+	w.handlerCost += (elapsed - w.handlerCost) / costSmoothing
+	if w.handlerCost*inlineSpillTailMax <= int64(inlineTailOverrun) {
+		w.costSampleIn = costSampleEvery
+	}
+}
+
 func (w *epollWorker) keepRunningInline() bool {
-	if w.inlineHead > 0 && len(w.inlineQ)-w.inlineHead <= inlineSpillTailMax {
+	if tail := len(w.inlineQ) - w.inlineHead; w.inlineHead > 0 && tail <= inlineSpillTailMax {
+		if w.tailFinishesSoon(tail) {
+			return true
+		}
 		w.spillFrom(w.inlineHead)
+		if w.inlinePending() {
+			w.carryInline()
+			return false
+		}
 		w.inlineQ = w.inlineQ[:0]
 		w.inlineHead = 0
 		return false
@@ -292,11 +323,20 @@ func (w *epollWorker) runInlineQueue() bool {
 			}
 			continue
 		}
+		if t.stream.conn.h2.parkedBytes != 0 && w.holdH2(t.stream) {
+			continue
+		}
 		seq := w.beginInlineRun(t.route)
 		t.stream.inlineSeq = seq
 		t.stream.run(true)
 		if !w.inlineRun.CompareAndSwap(seq, 0) {
 			return false
+		}
+		if w.costSampleAt != 0 {
+			w.endCostSample()
+		}
+		if t.stream.resp.BodyLen() >= h2LargeReply {
+			w.settleLargeH2(t.stream)
 		}
 	}
 	w.inlineQ = w.inlineQ[:0]
@@ -317,6 +357,7 @@ func (w *epollWorker) beginInlineRun(route uintptr) uint64 {
 	w.inlineSeq++
 	seq := w.inlineSeq
 	w.inlineRoute = route
+	w.startCostSample()
 	w.inlineRun.Store(seq)
 	if w.server.inlineWatch.parked.Load() {
 		w.server.inlineWatch.signal()
@@ -334,6 +375,9 @@ func (w *epollWorker) runH1InlineBurst(t inlineTask) bool {
 		if !w.inlineRun.CompareAndSwap(seq, 0) {
 			w.pushH1Done(c)
 			return false
+		}
+		if w.costSampleAt != 0 {
+			w.endCostSample()
 		}
 		if !c.h1FinishesOnLoop() {
 			w.pushH1Done(c)
@@ -375,21 +419,33 @@ func (w *epollWorker) carryInline() {
 }
 
 func (w *epollWorker) spillFrom(start int) {
+	kept := start
 	for i := start; i < len(w.inlineQ); i++ {
-		w.spillInline(w.inlineQ[i])
+		t := w.inlineQ[i]
 		w.inlineQ[i] = inlineTask{}
+		if t.stream != nil && t.stream.conn.h2.parkedBytes != 0 && w.holdH2(t.stream) {
+			continue
+		}
+		if t.stream != nil && t.stream.conn.h2.parkedBytes > 0 {
+			w.inlineQ[kept] = t
+			kept++
+			continue
+		}
+		w.spillInline(t)
 	}
-	w.inlineQ = w.inlineQ[:start]
+	w.inlineQ = w.inlineQ[:kept]
 }
 
 func (w *epollWorker) spillInline(t inlineTask) {
+	if t.stream != nil {
+		w.startH2Async(t.stream)
+		return
+	}
 	w.spawned++
 	switch {
 	case t.ws != nil:
 		wsSpilledDeliveries.Add(1)
 		w.handlers.run(t.ws.asyncDeliveryRunner())
-	case t.stream != nil:
-		w.handlers.run(t.stream.asyncRunner())
 	default:
 		w.handlers.run(t.conn.h1AsyncRunner())
 	}

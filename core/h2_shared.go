@@ -44,6 +44,8 @@ type tlsWorkerH2State struct {
 	prefaceReceived    bool
 	expectContinuation uint32
 	headerEndStream    bool
+	frameCompleted     bool
+	closed             h2ClosedStreams
 	appBufOff          int
 	headerAccum        []byte
 	headersBuf         [][2]string
@@ -55,6 +57,7 @@ type tlsWorkerH2State struct {
 	rstWindow    int64
 	sendingBytes int64
 	parkedBytes  int64
+	held         []*H2Stream
 	ctrlCount    int
 	ctrlWindow   int64
 
@@ -110,6 +113,8 @@ func (st *tlsWorkerH2State) init(tableSize uint32, headerListLimit int) {
 	st.highestStreamID = 0
 	st.prefaceReceived = false
 	st.expectContinuation = 0
+	st.frameCompleted = false
+	st.closed = h2ClosedStreams{}
 	st.headerEndStream = false
 	st.appBufOff = 0
 	st.headerAccum = shrinkBuffer(st.headerAccum, 4096)
@@ -358,6 +363,7 @@ func (st *tlsWorkerH2State) unlinkBusy(s *H2Stream) {
 func (st *tlsWorkerH2State) cancelBusy(cause error) {
 	for s := st.busy; s != nil; s = s.busyNext {
 		s.cancel.cancel(cause)
+		s.dropProxied()
 	}
 }
 
@@ -377,6 +383,7 @@ func (st *tlsWorkerH2State) cancelBusyStream(id uint32, cause error) *H2Stream {
 	}
 	s.abandoned = true
 	s.cancel.cancel(cause)
+	s.dropProxied()
 	return s
 }
 

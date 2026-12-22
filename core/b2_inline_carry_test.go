@@ -80,7 +80,6 @@ func b2QueueStreams(w *epollWorker, c *epollConn, rec *b2Recorder, first, count 
 }
 
 func b2FreshPass(w *epollWorker) {
-	w.startInlineSpillWindow()
 	w.startInlineBudget()
 }
 
@@ -99,6 +98,7 @@ func b2PassDeadline(w *epollWorker) {
 func b2PassSpillWindow(w *epollWorker) {
 	w.inlineSpillAt = turbo.Now() - b2DeadlinePassed
 	w.inlineDeadline = turbo.Now() + int64(b2SpillWait)
+	w.handlerCost = int64(b2SpillWait)
 	w.inlineCarried = false
 }
 
@@ -328,5 +328,38 @@ func TestB2InlineRunsLargeQueueDownToTailThenSpills(t *testing.T) {
 	slices.Sort(all)
 	if !slices.Equal(all, ids) {
 		t.Fatal("some handlers ran twice or never")
+	}
+}
+
+func TestB2InlineFinishesCheapTailInsteadOfSpilling(t *testing.T) {
+	w, c := newB2Worker(t)
+	rec := &b2Recorder{}
+	ids := b2QueueStreams(w, c, rec, 1, b2LargeQueue, nil)
+	b2PassSpillWindow(w)
+	w.handlerCost = 0
+	b2RunQueue(t, w)
+	if w.spawned != 0 || w.inlinePending() {
+		t.Fatalf("spawned=%d pending=%v, want cheap handlers finished inline", w.spawned, w.inlinePending())
+	}
+	if got := rec.snapshot(); !slices.Equal(got, ids) {
+		t.Fatalf("handlers ran out of order or incompletely (%d of %d)", len(got), len(ids))
+	}
+}
+
+func TestB2SpillKeepsStreamsOfConnectionsWithUnsentReplies(t *testing.T) {
+	w, c := newB2Worker(t)
+	rec := &b2Recorder{}
+	ids := b2QueueStreams(w, c, rec, 1, b2SmallQueue, nil)
+	w.maxPendingWrite = epollMaxPendingWriteDefault
+	c.h2.parkedBytes = 1
+	b2PassSpillWindow(w)
+	b2RunQueue(t, w)
+	if w.spawned != 0 || !w.inlineCarried || len(w.inlineQ)-w.inlineHead != b2SmallQueue-1 {
+		t.Fatalf("spawned=%d carried=%v queued=%d, want the tail kept on the loop", w.spawned, w.inlineCarried, len(w.inlineQ)-w.inlineHead)
+	}
+	b2LongPass(w)
+	b2RunQueue(t, w)
+	if got := rec.snapshot(); !slices.Equal(got, ids) {
+		t.Fatalf("handlers ran out of order or incompletely (%d of %d)", len(got), len(ids))
 	}
 }

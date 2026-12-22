@@ -8,6 +8,7 @@ import (
 	"html"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -120,6 +121,15 @@ func newStaticHandler(urlPrefix string, cfg StaticConfig) (HandlerFunc, *staticF
 			reqPath = "/" + reqPath
 		}
 
+		if strings.IndexByte(reqPath, '%') >= 0 {
+			decoded, err := url.PathUnescape(reqPath)
+			if err != nil {
+				resp.Status(400).String("Bad Request")
+				return
+			}
+			reqPath = decoded
+		}
+
 		cleanRel, ok := sanitizeStaticPath(reqPath)
 		if !ok {
 			resp.Status(400).String("Bad Request")
@@ -189,7 +199,7 @@ func newStaticHandler(urlPrefix string, cfg StaticConfig) (HandlerFunc, *staticF
 					if entry.IsDir() {
 						name += "/"
 					}
-					b.WriteString(fmt.Sprintf("<li><a href=\"%s\">%s</a></li>", html.EscapeString(dirURL+name), html.EscapeString(name)))
+					b.WriteString(fmt.Sprintf("<li><a href=\"%s\">%s</a></li>", html.EscapeString((&url.URL{Path: dirURL + name}).EscapedPath()), html.EscapeString(name)))
 				}
 				b.WriteString("</ul></body></html>")
 				resp.Status(200).SetHeader("Content-Type", "text/html; charset=utf-8").SetBody([]byte(b.String()))

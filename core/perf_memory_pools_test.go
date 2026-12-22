@@ -78,7 +78,7 @@ func TestPerfMemoryLargeBufCollectedBuffersAreNotServed(t *testing.T) {
 
 func TestPerfMemoryLargeBufBounds(t *testing.T) {
 	const maxPerClass = 4
-	p := largeBufPool{maxPerClass: maxPerClass}
+	p := largeBufPool{maxPerClass: maxPerClass, strongBytes: largeBufStrongBudget}
 	p.put(make([]byte, 0, 1<<17-1))
 	p.put(make([]byte, 0, 1<<22+1))
 	p.put(make([]byte, 0, 1<<20+8<<10))
@@ -105,7 +105,7 @@ func TestPerfMemoryLargeBufBounds(t *testing.T) {
 
 func TestPerfMemoryLargeBufFullClassDropsCollectedEntries(t *testing.T) {
 	const maxPerClass = 2
-	p := largeBufPool{maxPerClass: maxPerClass}
+	p := largeBufPool{maxPerClass: maxPerClass, strongBytes: largeBufStrongBudget}
 	class := largeBufClassAtLeast(1 << 18)
 	for range maxPerClass {
 		p.put(make([]byte, 0, largeBufClassSize(class)))

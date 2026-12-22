@@ -4,12 +4,13 @@ package core
 
 import (
 	"bytes"
-	"compress/flate"
 	"io"
 	"math"
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/klauspost/compress/flate"
 )
 
 const (
@@ -232,6 +233,10 @@ func (d *wsInflater) release() {
 }
 
 func wsInflate(compressed []byte, limit int64) ([]byte, uint16) {
+	return wsInflateInto(nil, compressed, limit)
+}
+
+func wsInflateInto(out, compressed []byte, limit int64) ([]byte, uint16) {
 	limit = min(limit, math.MaxInt64-1)
 	d := wsInflaterPool.Get().(*wsInflater)
 	defer d.release()
@@ -242,7 +247,6 @@ func wsInflate(compressed []byte, limit int64) ([]byte, uint16) {
 	if err := resetter.Reset(src, nil); err != nil {
 		return nil, wsStatusInvalidPayload
 	}
-	var out []byte
 	resetWork, resetBudget := int64(0), max(limit, wsInflateResetBudgetFloor)
 	for {
 		if len(out) == cap(out) {

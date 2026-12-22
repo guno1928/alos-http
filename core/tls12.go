@@ -5,7 +5,6 @@ package core
 import (
 	"bytes"
 	"crypto"
-	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/ecdsa"
@@ -119,21 +118,13 @@ type tls12Suite struct {
 	isChaCha bool
 }
 
-func newGCM(key []byte) (cipher.AEAD, error) {
-	b, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCM(b)
-}
-
 var tls12Suites = []tls12Suite{
-	{0xC02B, keyTypeECDSA, 16, 4, sha256.New, newGCM, false},
-	{0xC02F, keyTypeRSA, 16, 4, sha256.New, newGCM, false},
+	{0xC02B, keyTypeECDSA, 16, 4, sha256.New, newAESGCM, false},
+	{0xC02F, keyTypeRSA, 16, 4, sha256.New, newAESGCM, false},
 	{0xCCA9, keyTypeECDSA, 32, 12, sha256.New, chacha20poly1305.New, true},
 	{0xCCA8, keyTypeRSA, 32, 12, sha256.New, chacha20poly1305.New, true},
-	{0xC02C, keyTypeECDSA, 32, 4, sha512.New384, newGCM, false},
-	{0xC030, keyTypeRSA, 32, 4, sha512.New384, newGCM, false},
+	{0xC02C, keyTypeECDSA, 32, 4, sha512.New384, newAESGCM, false},
+	{0xC030, keyTypeRSA, 32, 4, sha512.New384, newAESGCM, false},
 }
 
 func negotiateTLS12Suite(clientIDs []uint16, kt tls12KeyType) *tls12Suite {

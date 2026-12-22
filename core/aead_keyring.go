@@ -3,7 +3,6 @@
 package core
 
 import (
-	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
 	"sync"
@@ -37,11 +36,7 @@ func newAEADKeyRing(keyLen int, rotation time.Duration, now func() int64) *aeadK
 }
 
 func newGCMFromKey(key []byte) cipher.AEAD {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		panic(err)
-	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := newAESGCM(key)
 	if err != nil {
 		panic(err)
 	}

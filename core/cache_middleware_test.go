@@ -556,10 +556,11 @@ func TestCache_EvictOverflow_OldestRemoved(t *testing.T) {
 	now := turbo.UnixNano()
 	for i := 0; i < 20; i++ {
 		rc.store.Store("k"+string(rune('A'+i)), &cachedResponse{storedAtNs: now + int64(i), expiresAtNs: now + int64(time.Hour)})
+		rc.entries.Add(1)
 	}
-	rc.evictOverflow()
-	if rc.Len() != 5 {
-		t.Fatalf("after evictOverflow Len=%d want 5", rc.Len())
+	rc.evictOldest()
+	if rc.Len() != 4 {
+		t.Fatalf("after eviction Len=%d want 4, leaving room for a new entry", rc.Len())
 	}
 	if _, ok := rc.store.Load("kA"); ok {
 		t.Fatal("oldest entry kA should have been evicted")
@@ -635,8 +636,8 @@ func TestCache_Concurrent_RaceFree(t *testing.T) {
 	if rc.Len() != paths {
 		t.Fatalf("cache holds %d entries after %d distinct paths", rc.Len(), paths)
 	}
-	if got := calls.Load(); got < paths || got > goroutines*paths {
-		t.Fatalf("handler ran %d times, want between %d and %d: each goroutine may miss each path at most once", got, paths, goroutines*paths)
+	if built := rc.builds.Load(); built != paths {
+		t.Fatalf("%d compressed copies built for %d paths, want one each", built, paths)
 	}
 }
 
@@ -693,7 +694,7 @@ func TestCache_BodyIsolation_CloneNotAliased(t *testing.T) {
 func TestCache_Defaults_Applied(t *testing.T) {
 	rc := NewResponseCache(CacheConfig{})
 	defer rc.Stop()
-	if rc.cfg.TTL != 60*time.Second || rc.cfg.MaxEntries != 10000 || rc.cfg.MaxBodyBytes != 1<<20 {
+	if rc.cfg.TTL != defaultCacheTTL || rc.cfg.MaxEntries != defaultCacheMaxEntries || rc.cfg.MaxTotalBytes != defaultCacheMaxBytes || rc.cfg.MaxBodyBytes != 1<<20 {
 		t.Fatalf("defaults wrong: %+v", rc.cfg)
 	}
 	if _, ok := rc.methods["GET"]; !ok {

@@ -1,0 +1,380 @@
+//go:build linux && amd64
+
+#include "textflag.h"
+
+#define FOLD \
+	MOVL $38, DX; \
+	XORL CX, CX; \
+	MULXQ R12, AX, BX; \
+	ADOXQ AX, R8; \
+	ADCXQ BX, R9; \
+	MULXQ R13, AX, BX; \
+	ADOXQ AX, R9; \
+	ADCXQ BX, R10; \
+	MULXQ R14, AX, BX; \
+	ADOXQ AX, R10; \
+	ADCXQ BX, R11; \
+	MULXQ R15, AX, BX; \
+	ADOXQ AX, R11; \
+	ADOXQ CX, BX; \
+	ADCXQ CX, BX; \
+	IMUL3Q $38, BX, BX; \
+	ADDQ BX, R8; \
+	ADCQ $0, R9; \
+	ADCQ $0, R10; \
+	ADCQ $0, R11; \
+	SBBQ AX, AX; \
+	ANDL $38, AX; \
+	ADDQ AX, R8
+
+#define MUL_REGISTERS(x, y) \
+	MOVQ 0+x, DX; \
+	MULXQ 0+y, R8, R9; \
+	MULXQ 8+y, AX, R10; \
+	ADDQ AX, R9; \
+	MULXQ 16+y, AX, R11; \
+	ADCQ AX, R10; \
+	MULXQ 24+y, AX, R12; \
+	ADCQ AX, R11; \
+	ADCQ $0, R12; \
+	MOVQ 8+x, DX; \
+	XORL R13, R13; \
+	XORL CX, CX; \
+	MULXQ 0+y, AX, BX; \
+	ADOXQ AX, R9; \
+	ADCXQ BX, R10; \
+	MULXQ 8+y, AX, BX; \
+	ADOXQ AX, R10; \
+	ADCXQ BX, R11; \
+	MULXQ 16+y, AX, BX; \
+	ADOXQ AX, R11; \
+	ADCXQ BX, R12; \
+	MULXQ 24+y, AX, BX; \
+	ADOXQ AX, R12; \
+	ADCXQ BX, R13; \
+	ADOXQ CX, R13; \
+	MOVQ 16+x, DX; \
+	XORL R14, R14; \
+	XORL CX, CX; \
+	MULXQ 0+y, AX, BX; \
+	ADOXQ AX, R10; \
+	ADCXQ BX, R11; \
+	MULXQ 8+y, AX, BX; \
+	ADOXQ AX, R11; \
+	ADCXQ BX, R12; \
+	MULXQ 16+y, AX, BX; \
+	ADOXQ AX, R12; \
+	ADCXQ BX, R13; \
+	MULXQ 24+y, AX, BX; \
+	ADOXQ AX, R13; \
+	ADCXQ BX, R14; \
+	ADOXQ CX, R14; \
+	MOVQ 24+x, DX; \
+	XORL R15, R15; \
+	XORL CX, CX; \
+	MULXQ 0+y, AX, BX; \
+	ADOXQ AX, R11; \
+	ADCXQ BX, R12; \
+	MULXQ 8+y, AX, BX; \
+	ADOXQ AX, R12; \
+	ADCXQ BX, R13; \
+	MULXQ 16+y, AX, BX; \
+	ADOXQ AX, R13; \
+	ADCXQ BX, R14; \
+	MULXQ 24+y, AX, BX; \
+	ADOXQ AX, R14; \
+	ADCXQ BX, R15; \
+	ADOXQ CX, R15; \
+	FOLD
+
+#define MUL(z, x, y) \
+	MUL_REGISTERS(x, y); \
+	MOVQ R8, 0+z; \
+	MOVQ R9, 8+z; \
+	MOVQ R10, 16+z; \
+	MOVQ R11, 24+z
+
+#define SQUARE_REGISTERS(x) \
+	MOVQ 0+x, DX; \
+	MULXQ 8+x, R9, R10; \
+	MULXQ 16+x, AX, R11; \
+	ADDQ AX, R10; \
+	MULXQ 24+x, AX, R12; \
+	ADCQ AX, R11; \
+	ADCQ $0, R12; \
+	MOVQ 8+x, DX; \
+	MULXQ 16+x, AX, BX; \
+	MULXQ 24+x, CX, R13; \
+	ADDQ AX, R11; \
+	ADCQ BX, R12; \
+	ADCQ $0, R13; \
+	ADDQ CX, R12; \
+	ADCQ $0, R13; \
+	MOVQ 16+x, DX; \
+	MULXQ 24+x, AX, R14; \
+	ADDQ AX, R13; \
+	ADCQ $0, R14; \
+	XORL R15, R15; \
+	ADDQ R9, R9; \
+	ADCQ R10, R10; \
+	ADCQ R11, R11; \
+	ADCQ R12, R12; \
+	ADCQ R13, R13; \
+	ADCQ R14, R14; \
+	ADCQ R15, R15; \
+	MOVQ 0+x, DX; \
+	MULXQ DX, R8, BX; \
+	ADDQ BX, R9; \
+	MOVQ 8+x, DX; \
+	MULXQ DX, AX, BX; \
+	ADCQ AX, R10; \
+	ADCQ BX, R11; \
+	MOVQ 16+x, DX; \
+	MULXQ DX, AX, BX; \
+	ADCQ AX, R12; \
+	ADCQ BX, R13; \
+	MOVQ 24+x, DX; \
+	MULXQ DX, AX, BX; \
+	ADCQ AX, R14; \
+	ADCQ BX, R15; \
+	FOLD
+
+#define SQUARE(z, x) \
+	SQUARE_REGISTERS(x); \
+	MOVQ R8, 0+z; \
+	MOVQ R9, 8+z; \
+	MOVQ R10, 16+z; \
+	MOVQ R11, 24+z
+
+#define ADD(z, x, y) \
+	MOVQ 0+x, R8; \
+	MOVQ 8+x, R9; \
+	MOVQ 16+x, R10; \
+	MOVQ 24+x, R11; \
+	ADDQ 0+y, R8; \
+	ADCQ 8+y, R9; \
+	ADCQ 16+y, R10; \
+	ADCQ 24+y, R11; \
+	SBBQ AX, AX; \
+	ANDL $38, AX; \
+	ADDQ AX, R8; \
+	ADCQ $0, R9; \
+	ADCQ $0, R10; \
+	ADCQ $0, R11; \
+	SBBQ AX, AX; \
+	ANDL $38, AX; \
+	ADDQ AX, R8; \
+	MOVQ R8, 0+z; \
+	MOVQ R9, 8+z; \
+	MOVQ R10, 16+z; \
+	MOVQ R11, 24+z
+
+#define SUB(z, x, y) \
+	MOVQ 0+x, R8; \
+	MOVQ 8+x, R9; \
+	MOVQ 16+x, R10; \
+	MOVQ 24+x, R11; \
+	SUBQ 0+y, R8; \
+	SBBQ 8+y, R9; \
+	SBBQ 16+y, R10; \
+	SBBQ 24+y, R11; \
+	SBBQ AX, AX; \
+	ANDL $38, AX; \
+	SUBQ AX, R8; \
+	SBBQ $0, R9; \
+	SBBQ $0, R10; \
+	SBBQ $0, R11; \
+	SBBQ AX, AX; \
+	ANDL $38, AX; \
+	SUBQ AX, R8; \
+	MOVQ R8, 0+z; \
+	MOVQ R9, 8+z; \
+	MOVQ R10, 16+z; \
+	MOVQ R11, 24+z
+
+#define MUL_A24_ADD(z, x, y) \
+	MOVL $121665, DX; \
+	MULXQ 0+x, R8, R9; \
+	MULXQ 8+x, AX, R10; \
+	ADDQ AX, R9; \
+	MULXQ 16+x, AX, R11; \
+	ADCQ AX, R10; \
+	MULXQ 24+x, AX, BX; \
+	ADCQ AX, R11; \
+	ADCQ $0, BX; \
+	ADDQ 0+y, R8; \
+	ADCQ 8+y, R9; \
+	ADCQ 16+y, R10; \
+	ADCQ 24+y, R11; \
+	ADCQ $0, BX; \
+	IMUL3Q $38, BX, BX; \
+	ADDQ BX, R8; \
+	ADCQ $0, R9; \
+	ADCQ $0, R10; \
+	ADCQ $0, R11; \
+	SBBQ AX, AX; \
+	ANDL $38, AX; \
+	ADDQ AX, R8; \
+	MOVQ R8, 0+z; \
+	MOVQ R9, 8+z; \
+	MOVQ R10, 16+z; \
+	MOVQ R11, 24+z
+
+#define SWAP(x, y) \
+	MOVQ 0+x, R8; \
+	MOVQ 0+y, R9; \
+	MOVQ R8, R10; \
+	CMOVQNE R9, R8; \
+	CMOVQNE R10, R9; \
+	MOVQ R8, 0+x; \
+	MOVQ R9, 0+y; \
+	MOVQ 8+x, R8; \
+	MOVQ 8+y, R9; \
+	MOVQ R8, R10; \
+	CMOVQNE R9, R8; \
+	CMOVQNE R10, R9; \
+	MOVQ R8, 8+x; \
+	MOVQ R9, 8+y; \
+	MOVQ 16+x, R8; \
+	MOVQ 16+y, R9; \
+	MOVQ R8, R10; \
+	CMOVQNE R9, R8; \
+	CMOVQNE R10, R9; \
+	MOVQ R8, 16+x; \
+	MOVQ R9, 16+y; \
+	MOVQ 24+x, R8; \
+	MOVQ 24+y, R9; \
+	MOVQ R8, R10; \
+	CMOVQNE R9, R8; \
+	CMOVQNE R10, R9; \
+	MOVQ R8, 24+x; \
+	MOVQ R9, 24+y
+
+#define POINT_U 0(SP)
+#define LOW_X 32(SP)
+#define LOW_Z 64(SP)
+#define HIGH_X 96(SP)
+#define HIGH_Z 128(SP)
+#define SUM 160(SP)
+#define DIFF 192(SP)
+#define AA 224(SP)
+#define BB 256(SP)
+#define E 288(SP)
+
+TEXT ·x25519LadderADX(SB), NOSPLIT, $336-24
+	MOVQ u+8(FP), SI
+	MOVQ 0(SI), R8
+	MOVQ R8, 0+POINT_U
+	MOVQ R8, 0+HIGH_X
+	MOVQ 8(SI), R8
+	MOVQ R8, 8+POINT_U
+	MOVQ R8, 8+HIGH_X
+	MOVQ 16(SI), R8
+	MOVQ R8, 16+POINT_U
+	MOVQ R8, 16+HIGH_X
+	MOVQ 24(SI), R8
+	MOVQ R8, 24+POINT_U
+	MOVQ R8, 24+HIGH_X
+	XORL R9, R9
+	MOVL $1, R10
+	MOVQ R10, 0+LOW_X
+	MOVQ R9, 8+LOW_X
+	MOVQ R9, 16+LOW_X
+	MOVQ R9, 24+LOW_X
+	MOVQ R9, 0+LOW_Z
+	MOVQ R9, 8+LOW_Z
+	MOVQ R9, 16+LOW_Z
+	MOVQ R9, 24+LOW_Z
+	MOVQ R10, 0+HIGH_Z
+	MOVQ R9, 8+HIGH_Z
+	MOVQ R9, 16+HIGH_Z
+	MOVQ R9, 24+HIGH_Z
+	MOVQ scalar+16(FP), DI
+	MOVQ $0, 320(SP)
+	MOVL $254, SI
+
+ladder:
+	MOVL SI, AX
+	SHRL $3, AX
+	MOVBLZX (DI)(AX*1), AX
+	MOVL SI, CX
+	ANDL $7, CX
+	SHRL CX, AX
+	ANDL $1, AX
+	MOVQ 320(SP), CX
+	MOVQ AX, 320(SP)
+	XORL AX, CX
+	SWAP(LOW_X, HIGH_X)
+	SWAP(LOW_Z, HIGH_Z)
+	ADD(SUM, LOW_X, LOW_Z)
+	SUB(DIFF, LOW_X, LOW_Z)
+	ADD(LOW_X, HIGH_X, HIGH_Z)
+	SUB(LOW_Z, HIGH_X, HIGH_Z)
+	MUL(HIGH_X, LOW_X, DIFF)
+	MUL(HIGH_Z, LOW_Z, SUM)
+	SQUARE(AA, SUM)
+	SQUARE(BB, DIFF)
+	SUB(E, AA, BB)
+	ADD(SUM, HIGH_Z, HIGH_X)
+	SUB(DIFF, HIGH_Z, HIGH_X)
+	SQUARE(HIGH_X, SUM)
+	SQUARE(DIFF, DIFF)
+	MUL(HIGH_Z, DIFF, POINT_U)
+	MUL(LOW_X, AA, BB)
+	MUL_A24_ADD(LOW_Z, E, AA)
+	MUL(LOW_Z, LOW_Z, E)
+	DECL SI
+	JGE ladder
+	MOVQ 320(SP), CX
+	TESTL CX, CX
+	SWAP(LOW_X, HIGH_X)
+	SWAP(LOW_Z, HIGH_Z)
+	MOVQ out+0(FP), DI
+	MOVQ 32(SP), R8
+	MOVQ R8, 0(DI)
+	MOVQ 40(SP), R8
+	MOVQ R8, 8(DI)
+	MOVQ 48(SP), R8
+	MOVQ R8, 16(DI)
+	MOVQ 56(SP), R8
+	MOVQ R8, 24(DI)
+	MOVQ 64(SP), R8
+	MOVQ R8, 32(DI)
+	MOVQ 72(SP), R8
+	MOVQ R8, 40(DI)
+	MOVQ 80(SP), R8
+	MOVQ R8, 48(DI)
+	MOVQ 88(SP), R8
+	MOVQ R8, 56(DI)
+	XORL AX, AX
+	LEAQ 0(SP), DI
+	MOVL $42, CX
+	REP
+	STOSQ
+	RET
+
+TEXT ·fieldMulADX(SB), NOSPLIT, $0-24
+	MOVQ x+8(FP), SI
+	MOVQ y+16(FP), DI
+	MUL_REGISTERS(0(SI), 0(DI))
+	MOVQ out+0(FP), DI
+	MOVQ R8, 0(DI)
+	MOVQ R9, 8(DI)
+	MOVQ R10, 16(DI)
+	MOVQ R11, 24(DI)
+	RET
+
+TEXT ·fieldSquareADX(SB), NOSPLIT, $0-24
+	MOVQ out+0(FP), DI
+	MOVQ x+8(FP), SI
+
+again:
+	SQUARE_REGISTERS(0(SI))
+	MOVQ R8, 0(DI)
+	MOVQ R9, 8(DI)
+	MOVQ R10, 16(DI)
+	MOVQ R11, 24(DI)
+	MOVQ DI, SI
+	DECQ times+16(FP)
+	JNZ again
+	RET

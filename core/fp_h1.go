@@ -87,6 +87,7 @@ type h1Parser struct {
 	status       int
 	keepAlive    bool
 	noBody       bool
+	chunked      bool
 	stream       bool
 	interim      uint8
 	remaining    int64
@@ -129,6 +130,10 @@ func (p *h1Parser) emit(c *backendConn, data []byte) bool {
 	return false
 }
 
+func (p *h1Parser) relaysBodyOf(n int) bool {
+	return p.stream && p.phase == h1PhaseBodyCL && int64(n) < p.remaining
+}
+
 type h1Proto struct{}
 
 func (h *h1Proto) connReady(c *backendConn) error {
@@ -147,13 +152,13 @@ func (h *h1Proto) attach(c *backendConn) error {
 		l.serBuf = appendH1Request(l.serBuf[:0], c.cur.req)
 		out = l.serBuf
 	}
-	if _, plain := c.transport.(*plainTransport); plain && c.wbuf.length() == 0 {
-		l.sendDirect(c, out)
-	} else {
-		if err := c.transport.wrapOut(c, out); err != nil {
+	if err := l.sendRequestBytes(c, out); err != nil {
+		return err
+	}
+	if ex := c.cur; ex != nil && len(ex.rawBody) > 0 && c.state != connClosed {
+		if err := l.sendRequestBytes(c, ex.rawBody); err != nil {
 			return err
 		}
-		l.flushWrites(c)
 	}
 	if ex := c.cur; ex != nil && ex.readTimeoutNano > 0 {
 		ex.deadline = l.nowNano() + ex.readTimeoutNano
@@ -164,11 +169,28 @@ func (h *h1Proto) attach(c *backendConn) error {
 	return nil
 }
 
+func (l *beLoop) sendRequestBytes(c *backendConn, p []byte) error {
+	if _, plain := c.transport.(*plainTransport); plain && c.wbuf.length() == 0 {
+		l.sendDirect(c, p)
+		return nil
+	}
+	if err := c.transport.wrapOut(c, p); err != nil {
+		return err
+	}
+	l.flushWrites(c)
+	return nil
+}
+
 func (h *h1Proto) onData(c *backendConn, data []byte) error {
-	c.rbuf.write(data)
 	if c.cur == nil {
 		return errFPBadResponse
 	}
+	if c.rbuf.length() == 0 && c.h1.relaysBodyOf(len(data)) {
+		c.h1.remaining -= int64(len(data))
+		c.h1.emit(c, data)
+		return nil
+	}
+	c.rbuf.write(data)
 	done, err := c.h1.advance(c)
 	if err != nil {
 		return err
@@ -271,6 +293,7 @@ func (p *h1Parser) advance(c *backendConn) (bool, error) {
 			if p.noBody {
 				return true, nil
 			}
+			p.chunked = chunked
 			p.stream = c.be.sink.shouldStreamResponse(c, contentLen)
 			if p.stream {
 				c.be.sink.beginStreamResponse(c, p, contentLen)

@@ -185,7 +185,7 @@ func (c *epollConn) serveH1(srv *Server, out []byte) ([]byte, int) {
 			c.h1Advance(2)
 			continue
 		}
-		if resp, consumed, closeConn, ok := srv.matchPlainRootFastRequest(data, c.tls); ok && !proxyActive && !srv.shuttingDown.Load() {
+		if resp, consumed, closeConn, ok := srv.matchPlainRootFastRequest(data, c.tls); ok && !proxyActive && !srv.shuttingDown.Load() && !srv.logRequests.Load() {
 			c.worker.reqs++
 			if srv.tryAcquireRequestSlot() {
 				srv.releaseRequestSlot()
@@ -252,6 +252,10 @@ func (c *epollConn) serveH1(srv *Server, out []byte) ([]byte, int) {
 				c.ownReadBuf(c.worker)
 				data = c.h1Unread()
 			}
+			if cap(c.reqBodyCopy) < bodyEnd-headerEnd {
+				recycleBodyBuf(c.reqBodyCopy)
+				c.reqBodyCopy = acquireBuf(bodyEnd - headerEnd)
+			}
 			decoded, trailers, dok := decodeChunkedInto(c.reqBodyCopy[:0], data[headerEnd:bodyEnd])
 			if !dok {
 				return c.h1Reject(out, 400, "Bad Request"), h1StepClose
@@ -303,6 +307,9 @@ func (c *epollConn) serveH1(srv *Server, out []byte) ([]byte, int) {
 
 		c.h1BodyDeadline = 0
 		c.worker.reqs++
+		if srv.logRequests.Load() {
+			srv.logRequest(c.req.Proto, c.req.Method, c.req.Path)
+		}
 		c.req.StreamWriter = nil
 		c.req.swFactory = nil
 		c.req.bodyStream = nil
@@ -312,6 +319,7 @@ func (c *epollConn) serveH1(srv *Server, out []byte) ([]byte, int) {
 		c.req.setOwnedRemoteAddr(c.remoteAddr)
 		c.req.IsTLS = c.tls
 		c.req.peerCerts = c.peerCerts
+		c.req.ja4 = c.ja4
 		c.req.TLSVersion = c.tlsVersion
 		if srv.misdirectsClientAuth(c.tlsCertEntry, c.req.Host) {
 			return c.h1Reject(out, 421, "Misdirected Request"), h1StepClose
