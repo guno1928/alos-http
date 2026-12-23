@@ -83,10 +83,10 @@ type epollH1StreamWriter struct {
 
 func (c *epollConn) newStreamWriter(req *Request) StreamWriter {
 	if req.h2Stream != nil {
-		c.worker.leaveInline(&req.h2Stream.inlineSeq)
+		c.worker.leaveInline(c, &req.h2Stream.inlineSeq)
 		return c.newH2StreamWriter(req)
 	}
-	c.worker.leaveInline(&c.h1InlineSeq)
+	c.worker.leaveInline(c, &c.h1InlineSeq)
 	return c.newH1StreamWriter(req)
 }
 

@@ -153,7 +153,7 @@ func (c *epollConn) attachH1Async(req *Request) net.Conn {
 	if req.connTakenOver {
 		return req.conn
 	}
-	c.worker.leaveInline(&c.h1InlineSeq)
+	c.worker.leaveInline(c, &c.h1InlineSeq)
 	gen := c.h1DispatchGen
 	done := make(chan struct{})
 	c.worker.postTask(func(w *epollWorker) {

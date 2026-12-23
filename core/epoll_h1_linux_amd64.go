@@ -403,12 +403,13 @@ func (c *epollConn) runH1(inline bool) {
 	srv := w.server
 	handler, route := c.h1Handler, c.h1Route
 	c.h1Handler, c.h1Route = nil, nil
-	var start int64
+	var start, demotedStart int64
 	var inlineID uintptr
-	if route != nil || inline {
-		start = turbo.Now()
+	if route != nil {
+		demotedStart = MonotonicNanotime()
 	}
 	if inline {
+		start = turbo.Now()
 		inlineID = c.h1InlineRoute
 	}
 	returned := false
@@ -420,10 +421,12 @@ func (c *epollConn) runH1(inline bool) {
 			c.resp.Status(500).String("Internal Server Error")
 		}
 		if route != nil {
-			srv.Router.observeDemoted(route, turbo.Since(start))
+			elapsed := monotonicSince(demotedStart)
+			c.trust.observe(elapsed)
+			srv.Router.observeDemoted(route, elapsed)
 		}
 		if inline {
-			w.observeInlineRun(inlineID, c.h1InlineSeq, start, r == nil && !returned)
+			w.observeInlineRun(c, inlineID, c.h1InlineSeq, start, r == nil && !returned)
 			w.endInlineHandler(&c.h1InlineSeq, r == nil && !returned)
 		}
 		if exited := r == nil && !returned; !inline || exited {

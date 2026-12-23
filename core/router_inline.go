@@ -29,6 +29,7 @@ type inlineRoute struct {
 	stalls     atomic.Int32
 	stallStart atomic.Int64
 	replyBytes atomic.Int64
+	trustAfter atomic.Int64
 }
 
 func (st *inlineRoute) noteReply(bytes int) {
@@ -90,9 +91,6 @@ func (r *Router) demotedInline(id uintptr) (*inlineRoute, bool) {
 	if !ok || !st.demoted.Load() {
 		return nil, false
 	}
-	if st.structural.Load() {
-		return nil, true
-	}
 	return st, true
 }
 
@@ -129,6 +127,13 @@ func (r *Router) demoteInline(id uintptr, structural bool) {
 	r.markDemoted(st, structural)
 }
 
+func (r *Router) noteHandOff(id uintptr, structural bool, loops int32) {
+	r.demoteInline(id, structural)
+	if st := r.inlineRouteState(id); !structural && st.stalls.Load() >= trustStallsPerLoopMax*loops {
+		st.trustAfter.Store(turbo.UnixNano() + int64(trustPauseAfterStalls))
+	}
+}
+
 func (r *Router) observeHandedOff(id uintptr, elapsed time.Duration, exited bool) {
 	if exited || elapsed >= inlineDemoteSlowRun {
 		r.markDemoted(r.inlineRouteState(id), false)
@@ -147,6 +152,9 @@ func (r *Router) markDemoted(st *inlineRoute, structural bool) {
 }
 
 func (r *Router) observeDemoted(st *inlineRoute, elapsed time.Duration) {
+	if st.structural.Load() {
+		return
+	}
 	if elapsed >= inlineSlowRun {
 		st.fastRuns.Store(0)
 		return
@@ -156,7 +164,7 @@ func (r *Router) observeDemoted(st *inlineRoute, elapsed time.Duration) {
 		return
 	}
 	st.fastRuns.Store(0)
-	if !st.structural.Load() && st.demoted.CompareAndSwap(true, false) {
+	if st.demoted.CompareAndSwap(true, false) {
 		r.inlineDemotedLive.Add(-1)
 	}
 }

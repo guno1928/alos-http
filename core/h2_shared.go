@@ -58,6 +58,11 @@ type tlsWorkerH2State struct {
 	sendingBytes int64
 	parkedBytes  int64
 	held         []*H2Stream
+
+	inlineWaiting []*H2Stream
+	inlineNext    int
+	inlineTurns   int
+
 	ctrlCount    int
 	ctrlWindow   int64
 

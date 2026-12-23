@@ -20,7 +20,7 @@ import (
 const (
 	epollConnSlabSize         = 128
 	epollEventBatch           = 512
-	epollListenBacklog        = 4096
+	epollListenBacklog        = 500_000
 	epollShrinkSlackSlabs     = 3
 	epollBufShrinkThreshold   = 32 << 10
 	epollNotSentLowat         = 8192
@@ -131,6 +131,8 @@ type epollConn struct {
 	tlsAlertSent bool
 	peerCerts    []*x509.Certificate
 	ja4          string
+	acceptedAt   int64
+	trust        connTrust
 	tlsCertEntry *CertEntry
 
 	tlsPeerClosed     bool
@@ -396,6 +398,7 @@ type epollWorker struct {
 	maxPendingWrite   int
 	lastSweep         int64
 	acceptResumeAt    int64
+	evictHand         int
 	acceptBackoff     time.Duration
 	draining          bool
 	drainExpired      bool
@@ -426,6 +429,9 @@ type epollWorker struct {
 	inlineRoute       uintptr
 	inlineQ           []inlineTask
 	inlineHead        int
+	inlineWaiting     int
+	inlineTailEnd     int
+	loopGoroutine     unsafe.Pointer
 	inlineDeadline    int64
 	inlineSpillAt     int64
 	inlineSeen        uint64
@@ -898,6 +904,7 @@ func (w *epollWorker) closeLoop() {
 func (w *epollWorker) loop() error {
 	resumed := w.resumed
 	w.resumed = false
+	atomic.StorePointer(&w.loopGoroutine, currentGoroutine())
 	for {
 		if !w.draining {
 			select {
@@ -930,6 +937,7 @@ func (w *epollWorker) loop() error {
 			}
 		}
 		resumed = false
+		turnStart := MonotonicNanotime()
 		w.refreshLimits()
 		tasksPending := false
 		for i := 0; i < n; i++ {
@@ -990,7 +998,7 @@ func (w *epollWorker) loop() error {
 			acceptPending = true
 		}
 		if acceptPending {
-			w.acceptLoop()
+			w.acceptLoop(acceptTurnEnd(turnStart))
 		}
 		w.sweepDeadlines()
 	}
@@ -1013,7 +1021,7 @@ func (w *epollWorker) waitEvents() (int, error) {
 		waitMs = min(waitMs, bodyAdmissionPollMs)
 	}
 	w.parked.Store(true)
-	if w.taskPending.Load() || w.inlinePending() {
+	if w.taskPending.Load() || w.inlinePending() || len(w.deferredReads) > 0 {
 		waitMs = 0
 	}
 	n, err := unix.EpollWait(w.epfd, w.events, waitMs)
@@ -1288,8 +1296,8 @@ func (c *epollConn) idleSettled() bool {
 		c.proxyEx == nil && c.pausedBackend == nil && c.h1Body == nil && c.h1Stream == nil && !c.takeoverPinned && !c.takeoverParked && c.ws == nil
 }
 
-func (w *epollWorker) acceptLoop() {
-	for {
+func (w *epollWorker) acceptLoop(stopAt int64) {
+	for accepted := 0; accepted == 0 || MonotonicNanotime() < stopAt; accepted++ {
 		if w.server.shuttingDown.Load() {
 			return
 		}
@@ -1341,6 +1349,8 @@ func (w *epollWorker) acceptLoop() {
 			c.deadline = deadlineFrom(w.headerTO)
 		}
 		c.remoteAddr = epollRemoteAddr(&w.acceptAddr)
+		c.acceptedAt = turbo.UnixNano()
+		c.trust.reset()
 		c.connLimiter = w.server.newConnLimiter()
 		c.ipHeld = false
 		c.ipKey = ""
@@ -1433,7 +1443,7 @@ func (w *epollWorker) configureAccepted(fd int) {
 func (w *epollWorker) admitAccepted(nfd int, limits *Limits) bool {
 	active := w.server.activeConns.Add(1)
 	Stats.ActiveConns.Add(1)
-	if w.server.shuttingDown.Load() || (limits.MaxConns > 0 && active > limits.MaxConns) {
+	if w.server.shuttingDown.Load() || (limits.MaxConns > 0 && active > limits.MaxConns && !w.makeRoomForConn(limits.MaxConns)) {
 		w.server.releaseTrackedConn()
 		Stats.ActiveConns.Add(-1)
 		_ = unix.Close(nfd)
@@ -1498,12 +1508,19 @@ func epollRemoteAddr(rsa *unix.RawSockaddrAny) string {
 }
 
 func (w *epollWorker) readable(c *epollConn, peerClosed bool) {
-	if w.inlineBacklogged() {
+	if c.readDeferred || w.inlineBacklogged() {
 		w.deferRead(c, peerClosed)
 		return
 	}
-	for w.readOnce(c, peerClosed) {
+	for range readRoundsPerTurn {
+		if !w.readOnce(c, peerClosed) {
+			return
+		}
 	}
+	if c.readScratch {
+		w.settleReadScratch(c)
+	}
+	w.deferRead(c, peerClosed)
 }
 
 func (w *epollWorker) readOnce(c *epollConn, peerClosed bool) (readAgain bool) {

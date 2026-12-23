@@ -23,6 +23,7 @@ const (
 	inlineCarryMax       = 1 << 16
 	inlineSpillTailMax   = handlerPoolWorkersPerLoop
 	h1InlineBurstMax     = 32
+	h2InlineTurnStreams  = 8
 )
 
 var errEpollLoopHandedOff = errors.New("epoll: event loop handed to a successor")
@@ -34,11 +35,13 @@ type inlineTask struct {
 	stream *H2Stream
 	route  uintptr
 	ws     *wsLoopConn
+	turn   bool
 }
 
 type inlineWatchdog struct {
 	mu      sync.Mutex
 	workers []*epollWorker
+	loops   atomic.Int32
 	active  bool
 	_       [CacheLineSize]byte
 	parked  atomic.Bool
@@ -58,6 +61,7 @@ func (iw *inlineWatchdog) add(w *epollWorker) {
 		iw.wake = make(chan struct{}, 1)
 	}
 	iw.workers = append(iw.workers, w)
+	iw.loops.Store(int32(len(iw.workers)))
 	start := !iw.active
 	iw.active = true
 	iw.mu.Unlock()
@@ -74,6 +78,7 @@ func (iw *inlineWatchdog) remove(w *epollWorker) {
 			iw.workers[i] = iw.workers[last]
 			iw.workers[last] = nil
 			iw.workers = iw.workers[:last]
+			iw.loops.Store(int32(last))
 			break
 		}
 	}
@@ -89,6 +94,7 @@ func (iw *inlineWatchdog) signal() {
 }
 
 func (iw *inlineWatchdog) run() {
+	go goroutineProbeOnce.Do(locateGoroutineStatus)
 	idle := 0
 	for {
 		turbo.Sleep(inlineWatchTick)
@@ -156,6 +162,9 @@ func (w *epollWorker) checkInlineStall() bool {
 		w.inlineSeen = run
 		return true
 	}
+	if w.waitsForCPU() {
+		return true
+	}
 	w.inlineSeen = 0
 	w.handOff(run, false)
 	return false
@@ -166,7 +175,7 @@ func (w *epollWorker) handOff(seq uint64, structural bool) {
 		return
 	}
 	if w.inlineRoute != 0 {
-		w.server.Router.demoteInline(w.inlineRoute, structural)
+		w.server.Router.noteHandOff(w.inlineRoute, structural, w.server.inlineWatch.loops.Load())
 	}
 	inlineHandoffs.Add(1)
 	w.handlerCost, w.costSampleAt, w.costSampleIn = int64(inlineWatchTick), 0, 0
@@ -180,9 +189,10 @@ func (w *epollWorker) runSuccessor() {
 	}
 }
 
-func (w *epollWorker) leaveInline(seq *uint64) {
+func (w *epollWorker) leaveInline(c *epollConn, seq *uint64) {
 	if s := *seq; s != 0 {
 		*seq = 0
+		c.trust.revoke()
 		w.handOff(s, true)
 	}
 }
@@ -195,10 +205,11 @@ func (w *epollWorker) endInlineHandler(seq *uint64, exiting bool) {
 	}
 }
 
-func (w *epollWorker) observeInlineRun(route uintptr, seq uint64, start int64, exited bool) {
+func (w *epollWorker) observeInlineRun(c *epollConn, route uintptr, seq uint64, start int64, exited bool) {
 	if seq == 0 || (w.inlineRun.Load() == seq && !exited) {
 		return
 	}
+	c.trust.revoke()
 	w.server.Router.observeHandedOff(route, turbo.Since(start), exited)
 }
 
@@ -214,20 +225,20 @@ func (w *epollWorker) inlineCandidate() bool {
 	return srv.proxy.Load() == nil && srv.httpRouter.Load() == nil
 }
 
-func (w *epollWorker) pickInline(req *Request) (HandlerFunc, *inlineRoute, bool) {
+func (w *epollWorker) pickInline(c *epollConn, req *Request) (HandlerFunc, *inlineRoute, bool) {
 	r := w.server.Router
 	handler := r.Lookup(req.Method, req.Path, req)
 	if !w.inlineAll && !r.isInlineRoute(handler) {
 		return handler, nil, false
 	}
 	if route, demoted := r.demotedInline(handlerIdentity(handler)); demoted {
-		return handler, route, false
+		return handler, route, route.trusts(c)
 	}
 	return handler, nil, true
 }
 
 func (w *epollWorker) queueH1Inline(c *epollConn) bool {
-	handler, route, inline := w.pickInline(&c.req)
+	handler, route, inline := w.pickInline(c, &c.req)
 	if c.h1DispatchFast {
 		c.h1Handler = handler
 	}
@@ -240,21 +251,61 @@ func (w *epollWorker) queueH1Inline(c *epollConn) bool {
 }
 
 func (w *epollWorker) queueH2Inline(s *H2Stream) bool {
-	handler, route, inline := w.pickInline(&s.req)
+	handler, route, inline := w.pickInline(s.conn, &s.req)
 	s.handler = handler
 	s.route = route
 	s.handlerID = handlerIdentity(handler)
 	if !inline {
 		return false
 	}
-	w.inlineQ = append(w.inlineQ, inlineTask{stream: s, route: s.handlerID})
+	st := &s.conn.h2
+	if st.inlineTurns >= h2InlineTurnStreams {
+		st.awaitInlineTurn(s)
+		w.inlineWaiting++
+		return true
+	}
+	st.inlineTurns++
+	w.inlineQ = append(w.inlineQ, inlineTask{stream: s, route: s.handlerID, turn: true})
 	return true
+}
+
+func (st *tlsWorkerH2State) awaitInlineTurn(s *H2Stream) {
+	if len(st.inlineWaiting) == cap(st.inlineWaiting) && st.inlineNext > len(st.inlineWaiting)/2 {
+		kept := copy(st.inlineWaiting, st.inlineWaiting[st.inlineNext:])
+		clear(st.inlineWaiting[kept:])
+		st.inlineWaiting, st.inlineNext = st.inlineWaiting[:kept], 0
+	}
+	st.inlineWaiting = append(st.inlineWaiting, s)
+}
+
+func (w *epollWorker) endInlineTurn(t inlineTask) {
+	if !t.turn {
+		return
+	}
+	st := &t.stream.conn.h2
+	if st.inlineNext == len(st.inlineWaiting) {
+		st.inlineTurns--
+		return
+	}
+	next := st.inlineWaiting[st.inlineNext]
+	st.inlineWaiting[st.inlineNext] = nil
+	st.inlineNext++
+	if st.inlineNext == len(st.inlineWaiting) {
+		st.inlineWaiting, st.inlineNext = st.inlineWaiting[:0], 0
+	}
+	w.inlineWaiting--
+	w.inlineQ = append(w.inlineQ, inlineTask{stream: next, route: next.handlerID, turn: true})
+}
+
+func (w *epollWorker) inlineQueued() int {
+	return len(w.inlineQ) - w.inlineHead + w.inlineWaiting
 }
 
 func (w *epollWorker) startInlineBudget() {
 	w.inlineDeadline = turbo.Now() + int64(inlineBatchBudget)
 	w.inlineSpillAt = w.inlineDeadline
 	w.inlineCarried = false
+	w.inlineTailEnd = 0
 }
 
 func (w *epollWorker) tailFinishesSoon(tail int) bool {
@@ -279,9 +330,16 @@ func (w *epollWorker) endCostSample() {
 }
 
 func (w *epollWorker) keepRunningInline() bool {
-	if tail := len(w.inlineQ) - w.inlineHead; w.inlineHead > 0 && tail <= inlineSpillTailMax {
+	if tail := w.inlineQueued(); w.inlineHead > 0 && tail <= inlineSpillTailMax {
 		if w.tailFinishesSoon(tail) {
-			return true
+			if w.inlineTailEnd == 0 {
+				w.inlineTailEnd = w.inlineHead + tail
+			}
+			if w.inlineHead < w.inlineTailEnd {
+				return true
+			}
+			w.carryInline()
+			return false
 		}
 		w.spillFrom(w.inlineHead)
 		if w.inlinePending() {
@@ -323,6 +381,7 @@ func (w *epollWorker) runInlineQueue() bool {
 			}
 			continue
 		}
+		w.endInlineTurn(t)
 		if t.stream.conn.h2.parkedBytes != 0 && w.holdH2(t.stream) {
 			continue
 		}
@@ -424,6 +483,7 @@ func (w *epollWorker) spillFrom(start int) {
 		t := w.inlineQ[i]
 		w.inlineQ[i] = inlineTask{}
 		if t.stream != nil && t.stream.conn.h2.parkedBytes != 0 && w.holdH2(t.stream) {
+			w.endInlineTurn(t)
 			continue
 		}
 		if t.stream != nil && t.stream.conn.h2.parkedBytes > 0 {
@@ -431,6 +491,7 @@ func (w *epollWorker) spillFrom(start int) {
 			kept++
 			continue
 		}
+		w.endInlineTurn(t)
 		w.spillInline(t)
 	}
 	w.inlineQ = w.inlineQ[:kept]

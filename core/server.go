@@ -661,6 +661,7 @@ type Server struct {
 	certInitErr       error
 	x25519Pool        *x25519KeyPool
 	activeConns       atomic.Int64
+	connLimitLoggedAt atomic.Int64
 	shuttingDown      atomic.Bool
 	drainDone         chan struct{}
 	drainOnce         sync.Once

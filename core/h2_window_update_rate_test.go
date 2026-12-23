@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -52,11 +53,14 @@ func TestH2BufferedBodyLargerThanTheStreamWindowIsDeliveredIntact(t *testing.T) 
 	}
 }
 
+const windowFillPause = 300 * time.Millisecond
+
 func TestH2BufferedBodyOverThePendingCapIsResetCleanly(t *testing.T) {
 	addr := bufferedBodyServer(t, bufferedOverCapBytes)
 	cl := h2TLSClient()
 	resp, err := cl.Get("https://" + addr + "/big")
 	if err == nil {
+		time.Sleep(windowFillPause)
 		_, err = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
 	}

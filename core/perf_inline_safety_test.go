@@ -384,8 +384,8 @@ func TestInlineSafetyStreamingLeavesLoop(t *testing.T) {
 			}
 		}
 		st, demoted := ts.srv.Router.demotedInline(handlerIdentity(ts.srv.Router.Lookup("GET", "/stream", &Request{})))
-		if !demoted || st != nil {
-			t.Fatalf("streaming route: demoted=%v repromotable=%v, want a permanent demotion", demoted, st != nil)
+		if !demoted || !st.structural.Load() {
+			t.Fatalf("streaming route: demoted=%v, want a permanent demotion", demoted)
 		}
 		if status, body := inlineSafetyDial(t, ts).get(t, "/where"); status != 200 || body != "inline:w" {
 			t.Fatalf("fast route after streaming: %d %q", status, body)

@@ -834,12 +834,13 @@ func (s *H2Stream) run(inline bool) {
 	srv := w.server
 	handler, route := s.handler, s.route
 	s.handler, s.route = nil, nil
-	var start int64
+	var start, demotedStart int64
 	var inlineID uintptr
-	if route != nil || inline {
-		start = turbo.Now()
+	if route != nil {
+		demotedStart = MonotonicNanotime()
 	}
 	if inline {
+		start = turbo.Now()
 		inlineID = handlerIdentity(handler)
 	}
 	returned := false
@@ -851,10 +852,12 @@ func (s *H2Stream) run(inline bool) {
 			s.resp.Status(500).String("Internal Server Error")
 		}
 		if route != nil {
-			srv.Router.observeDemoted(route, turbo.Since(start))
+			elapsed := monotonicSince(demotedStart)
+			s.conn.trust.observe(elapsed)
+			srv.Router.observeDemoted(route, elapsed)
 		}
 		if inline {
-			w.observeInlineRun(inlineID, s.inlineSeq, start, r == nil && !returned)
+			w.observeInlineRun(s.conn, inlineID, s.inlineSeq, start, r == nil && !returned)
 			w.endInlineHandler(&s.inlineSeq, r == nil && !returned)
 		}
 		s.req.awaitH2Tunnel()

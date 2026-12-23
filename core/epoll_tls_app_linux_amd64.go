@@ -140,7 +140,9 @@ func (c *epollConn) epollTLSH2Drain(srv *Server) int {
 	savedWrite := c.writeBuf
 	c.writeBuf = c.plainBuf[:0]
 	c.inTLSFrameDrain = true
+	c.h2.sealedBacklog = len(savedWrite) - c.writeSent
 	action := c.epollProcessH2FramesTLS(srv)
+	c.h2.sealedBacklog = 0
 	c.inTLSFrameDrain = false
 	plain := c.writeBuf
 	c.plainBuf = plain[:0]
