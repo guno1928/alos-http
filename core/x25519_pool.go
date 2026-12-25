@@ -139,8 +139,10 @@ func newX25519KeyPool(size int) *x25519KeyPool {
 
 func (p *x25519KeyPool) fillLoop() {
 	defer p.wg.Done()
+	var batch [x25519BatchSize]x25519Keypair
+	defer clear(batch[:])
 	for {
-		kp, err := generateX25519Keypair()
+		fresh, err := generateX25519Keypairs(&batch)
 		if err != nil {
 			select {
 			case <-p.stop:
@@ -149,26 +151,55 @@ func (p *x25519KeyPool) fillLoop() {
 			}
 			continue
 		}
-		select {
-		case p.ch <- kp:
-		case <-p.stop:
-			kp.zero()
-			return
+		for i := range fresh {
+			select {
+			case p.ch <- fresh[i]:
+				fresh[i].zero()
+			case <-p.stop:
+				return
+			}
 		}
 	}
 }
 
+func generateX25519Keypairs(batch *[x25519BatchSize]x25519Keypair) ([]x25519Keypair, error) {
+	if hasIFMA {
+		return batch[:], generateX25519Batch(batch)
+	}
+	kp, err := generateX25519Keypair()
+	batch[0] = kp
+	return batch[:1], err
+}
+
 func (p *x25519KeyPool) Get() (x25519Keypair, error) {
-	if p != nil {
+	if p == nil {
+		return generateX25519Keypair()
+	}
+	select {
+	case kp := <-p.ch:
+		return kp, nil
+	default:
+	}
+	var batch [x25519BatchSize]x25519Keypair
+	defer clear(batch[:])
+	fresh, err := generateX25519Keypairs(&batch)
+	if err != nil {
+		return x25519Keypair{}, err
+	}
+	p.offer(fresh[1:])
+	return fresh[0], nil
+}
+
+func (p *x25519KeyPool) offer(spare []x25519Keypair) {
+	for i := range spare {
 		select {
-		case kp, ok := <-p.ch:
-			if ok {
-				return kp, nil
-			}
+		case <-p.stop:
+			return
+		case p.ch <- spare[i]:
 		default:
+			return
 		}
 	}
-	return generateX25519Keypair()
 }
 
 func (p *x25519KeyPool) Close() {
@@ -178,9 +209,13 @@ func (p *x25519KeyPool) Close() {
 	p.closeOnce.Do(func() {
 		close(p.stop)
 		p.wg.Wait()
-		close(p.ch)
-		for kp := range p.ch {
-			kp.zero()
+		for {
+			select {
+			case kp := <-p.ch:
+				kp.zero()
+			default:
+				return
+			}
 		}
 	})
 }

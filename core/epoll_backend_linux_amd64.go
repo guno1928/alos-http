@@ -20,6 +20,10 @@ import (
 const (
 	epollConnSlabSize         = 128
 	epollEventBatch           = 512
+	epollEventBatchMin        = 4
+	epollEventBatchMax        = 32
+	epollRequestsPerRound     = 80
+	epollSmallRoundMaxCost    = 10 * time.Microsecond
 	epollListenBacklog        = 500_000
 	epollShrinkSlackSlabs     = 3
 	epollBufShrinkThreshold   = 32 << 10
@@ -372,6 +376,7 @@ type epollWorker struct {
 	peers             map[uint32]*epollConn
 	pool              epollConnPool
 	events            []unix.EpollEvent
+	eventBatch        int
 	taskCh            chan func(*epollWorker)
 	handlers          *handlerPool
 	taskPending       atomic.Bool
@@ -681,6 +686,7 @@ func newEpollWorkerOnListener(s *Server, lfd int, minPrealloc int) (*epollWorker
 		wakeFd:     wfd,
 		conns:      make([]*epollConn, 1024),
 		events:     make([]unix.EpollEvent, epollEventBatch),
+		eventBatch: epollEventBatchMax,
 		taskCh:     make(chan func(*epollWorker), epollTaskQueueSize),
 		handlers:   newHandlerPool(handlerPoolWorkersPerLoop),
 		flushList:  make([]*epollConn, 0, 64),
@@ -963,6 +969,7 @@ func (w *epollWorker) loop() error {
 			}
 			w.serviceConn(c, w.events[i].Events)
 		}
+		w.eventBatch = nextEventBatch(n, w.inlineQueued())
 		if tasksPending {
 			_, _ = unix.Read(w.wakeFd, w.wakeBuf[:])
 		}
@@ -1004,6 +1011,20 @@ func (w *epollWorker) loop() error {
 	}
 }
 
+func nextEventBatch(events, queuedRequests int) int {
+	if queuedRequests <= events {
+		return epollEventBatchMax
+	}
+	return max(epollEventBatchMin, min(epollEventBatchMax, epollRequestsPerRound*events/queuedRequests))
+}
+
+func (w *epollWorker) eventsToRead() int {
+	if w.inlineQueued() > 0 || w.handlerCost > int64(epollSmallRoundMaxCost) {
+		return len(w.events)
+	}
+	return w.eventBatch
+}
+
 // waitEvents blocks for readiness. The parked flag lets postTask skip the
 // eventfd wake whenever the worker is not actually inside epoll_wait.
 func (w *epollWorker) waitEvents() (int, error) {
@@ -1024,7 +1045,7 @@ func (w *epollWorker) waitEvents() (int, error) {
 	if w.taskPending.Load() || w.inlinePending() || len(w.deferredReads) > 0 {
 		waitMs = 0
 	}
-	n, err := unix.EpollWait(w.epfd, w.events, waitMs)
+	n, err := unix.EpollWait(w.epfd, w.events[:w.eventsToRead()], waitMs)
 	w.parked.Store(false)
 	return n, err
 }
