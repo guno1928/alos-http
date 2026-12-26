@@ -1555,24 +1555,20 @@ func hpackHuffmanDecodeInto(dst, src []byte) ([]byte, bool) {
 }
 
 
+const hpackHuffmanStackBytes = 256
+
 func hpackHuffmanDecode(src []byte) (string, bool) {
-	var stackBuf [256]byte
-	var dst []byte
-	if len(src)*2 <= len(stackBuf) {
-		dst = stackBuf[:0]
-	} else {
-		bp := MediumBufPool.Get().(*[]byte)
-		dst = (*bp)[:0]
-		defer func() {
-			*bp = dst[:0]
-			MediumBufPool.Put(bp)
-		}()
+	if len(src)*2 <= hpackHuffmanStackBytes {
+		var stackBuf [hpackHuffmanStackBytes]byte
+		dst, ok := hpackHuffmanDecodeInto(stackBuf[:0], src)
+		return string(dst), ok
 	}
-	dst, ok := hpackHuffmanDecodeInto(dst, src)
-	if !ok {
-		return "", false
-	}
-	return string(dst), true
+	bp := MediumBufPool.Get().(*[]byte)
+	dst, ok := hpackHuffmanDecodeInto((*bp)[:0], src)
+	decoded := string(dst)
+	*bp = dst[:0]
+	MediumBufPool.Put(bp)
+	return decoded, ok
 }
 
 var huffmanCodes = [257]struct {

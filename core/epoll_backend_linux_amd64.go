@@ -23,7 +23,6 @@ const (
 	epollEventBatchMin        = 4
 	epollEventBatchMax        = 32
 	epollRequestsPerRound     = 80
-	epollSmallRoundMaxCost    = 10 * time.Microsecond
 	epollListenBacklog        = 500_000
 	epollShrinkSlackSlabs     = 3
 	epollBufShrinkThreshold   = 32 << 10
@@ -137,6 +136,8 @@ type epollConn struct {
 	ja4          string
 	acceptedAt   int64
 	trust        connTrust
+	load         connLoad
+	queuedEvents uint32
 	tlsCertEntry *CertEntry
 
 	tlsPeerClosed     bool
@@ -377,6 +378,11 @@ type epollWorker struct {
 	pool              epollConnPool
 	events            []unix.EpollEvent
 	eventBatch        int
+	heavyReady        []epollConnRef
+	heavyNext         int
+	heavySkipped      int
+	loadWindow        int64
+	lightServed       bool
 	taskCh            chan func(*epollWorker)
 	handlers          *handlerPool
 	taskPending       atomic.Bool
@@ -828,6 +834,7 @@ func (w *epollWorker) serviceConn(c *epollConn, evs uint32) {
 			w.closeConn(c)
 		}
 	}()
+	c.load.add(w.loadWindow)
 	if evs&(unix.EPOLLERR|unix.EPOLLHUP) != 0 && evs&unix.EPOLLIN == 0 {
 		w.closeConn(c)
 		return
@@ -945,6 +952,8 @@ func (w *epollWorker) loop() error {
 		resumed = false
 		turnStart := MonotonicNanotime()
 		w.refreshLimits()
+		w.loadWindow, w.lightServed = currentLoadWindow(), false
+		backlogged := w.inlineQueued() > 0
 		tasksPending := false
 		for i := 0; i < n; i++ {
 			fd := int(w.events[i].Fd)
@@ -967,9 +976,9 @@ func (w *epollWorker) loop() error {
 			if c == nil {
 				continue
 			}
-			w.serviceConn(c, w.events[i].Events)
+			w.takeEvents(c, w.events[i].Events)
 		}
-		w.eventBatch = nextEventBatch(n, w.inlineQueued())
+		w.serveHeavy(backlogged)
 		if tasksPending {
 			_, _ = unix.Read(w.wakeFd, w.wakeBuf[:])
 		}
@@ -1018,13 +1027,6 @@ func nextEventBatch(events, queuedRequests int) int {
 	return max(epollEventBatchMin, min(epollEventBatchMax, epollRequestsPerRound*events/queuedRequests))
 }
 
-func (w *epollWorker) eventsToRead() int {
-	if w.inlineQueued() > 0 || w.handlerCost > int64(epollSmallRoundMaxCost) {
-		return len(w.events)
-	}
-	return w.eventBatch
-}
-
 // waitEvents blocks for readiness. The parked flag lets postTask skip the
 // eventfd wake whenever the worker is not actually inside epoll_wait.
 func (w *epollWorker) waitEvents() (int, error) {
@@ -1042,10 +1044,10 @@ func (w *epollWorker) waitEvents() (int, error) {
 		waitMs = min(waitMs, bodyAdmissionPollMs)
 	}
 	w.parked.Store(true)
-	if w.taskPending.Load() || w.inlinePending() || len(w.deferredReads) > 0 {
+	if w.taskPending.Load() || w.inlinePending() || len(w.deferredReads) > 0 || w.heavyWaiting() {
 		waitMs = 0
 	}
-	n, err := unix.EpollWait(w.epfd, w.events[:w.eventsToRead()], waitMs)
+	n, err := unix.EpollWait(w.epfd, w.events, waitMs)
 	w.parked.Store(false)
 	return n, err
 }
@@ -1372,6 +1374,7 @@ func (w *epollWorker) acceptLoop(stopAt int64) {
 		c.remoteAddr = epollRemoteAddr(&w.acceptAddr)
 		c.acceptedAt = turbo.UnixNano()
 		c.trust.reset()
+		c.load, c.queuedEvents = connLoad{}, 0
 		c.connLimiter = w.server.newConnLimiter()
 		c.ipHeld = false
 		c.ipKey = ""

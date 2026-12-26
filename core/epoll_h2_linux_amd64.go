@@ -802,6 +802,7 @@ func (c *epollConn) epollH2DispatchStream(srv *Server, streamID uint32, stream *
 		}
 	}
 
+	c.load.add(w.loadWindow)
 	stream.dispatchGen = gen
 	stream.conn = c
 	stream.req.swFactory = c

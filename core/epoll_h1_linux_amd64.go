@@ -379,6 +379,7 @@ func (c *epollConn) serveH1(srv *Server, out []byte) ([]byte, int) {
 			out = c.startH1BodyStream(w, out, chunked, contentLength)
 		}
 		c.h1DispatchFast = srv.fastDispatch.Load()
+		c.load.add(w.loadWindow)
 		if ds == nil && !streamBody && w.inlineCandidate() && w.queueH1Inline(c) {
 			return out, h1StepDispatched
 		}
